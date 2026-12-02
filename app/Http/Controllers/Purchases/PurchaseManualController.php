@@ -223,7 +223,8 @@ class PurchaseManualController extends Controller
                     $request->items,
                     $supplierId,
                     (string) $invoiceNumber,
-                    $documentType
+                    $documentType,
+                    $request->boolean('is_shared')
                 );
             } elseif ($request->has('expense_details')) {
                 $this->storeExpenseDetails($invoice, $request->expense_details);
@@ -381,7 +382,7 @@ class PurchaseManualController extends Controller
      *
      * @return array Resumen de separación entre mercadería comercial e insumos/gastos operativos
      */
-    private function storeInventoryItems(Invoice $invoice, array $items, int $supplierId, string $invoiceNumber, string $documentType = Invoice::DOC_INVOICE): array
+    private function storeInventoryItems(Invoice $invoice, array $items, int $supplierId, string $invoiceNumber, string $documentType = Invoice::DOC_INVOICE, bool $isShared = false): array
     {
         $defaultWarehouseId = \App\Models\Config\Warehouse::first()?->id ?? 1;
         $defaultUnitId = \App\Models\Config\Unit::first()?->id ?? 1;
@@ -488,6 +489,15 @@ class PurchaseManualController extends Controller
             $brand = !empty($item['brand']) ? trim($item['brand']) : ($isCommercial ? 'SM' : 'N/A');
             $itemCatId = $isCommercial ? ($item['product_categorie_id'] ?? $defaultCatId) : null;
 
+            $selectedForInventory = !isset($item['selected_for_inventory'])
+                || $item['selected_for_inventory'] === true
+                || $item['selected_for_inventory'] === 1
+                || $item['selected_for_inventory'] === '1'
+                || $item['selected_for_inventory'] === 'true';
+
+            $isForColleague = (isset($item['is_for_colleague']) && ($item['is_for_colleague'] === true || $item['is_for_colleague'] === 1 || $item['is_for_colleague'] === '1' || $item['is_for_colleague'] === 'true'))
+                || ($isShared && !$selectedForInventory);
+
             InvoiceItem::create([
                 'invoice_id' => $invoice->id,
                 'code' => $itemCode,
@@ -500,15 +510,15 @@ class PurchaseManualController extends Controller
                 'total' => $itemTotal,
                 'item_type' => $rawItemType,
                 'usage_type' => $rawUsageType,
+                'is_for_colleague' => $isForColleague,
                 'product_categorie_id' => $itemCatId,
                 'brand' => $brand,
             ]);
 
-            $selectedForInventory = !isset($item['selected_for_inventory'])
-                || $item['selected_for_inventory'] === true
-                || $item['selected_for_inventory'] === 1
-                || $item['selected_for_inventory'] === '1'
-                || $item['selected_for_inventory'] === 'true';
+            // Si el ítem pertenece a terceros en una factura compartida, no entra a inventario ni a gastos del taller
+            if ($isForColleague) {
+                continue;
+            }
 
             // 1. PRODUCTO COMERCIAL PARA VENTA
             if ($isCommercial && $selectedForInventory) {

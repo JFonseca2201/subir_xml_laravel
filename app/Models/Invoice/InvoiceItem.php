@@ -22,6 +22,7 @@ class InvoiceItem extends Model
         'total',
         'item_type',
         'usage_type',
+        'is_for_colleague',
         'product_categorie_id',
         'brand',
     ];
@@ -35,6 +36,7 @@ class InvoiceItem extends Model
         'subtotal' => 'decimal:2',
         'tax' => 'decimal:2',
         'total' => 'decimal:2',
+        'is_for_colleague' => 'boolean',
     ];
 
     protected static function boot()

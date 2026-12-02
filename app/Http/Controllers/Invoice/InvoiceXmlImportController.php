@@ -9,6 +9,7 @@ use App\Models\Invoice\Invoice;
 use App\Models\Invoice\InvoiceItem;
 use App\Models\Product\Product;
 use App\Models\Supplier\Supplier;
+use App\Services\Purchases\PurchasePdfService;
 // MODELS
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -436,6 +437,14 @@ class InvoiceXmlImportController extends Controller
             'status' => 200,
             'exists' => false,
         ]);
+    }
+
+    public function pdf(Request $request, $id, PurchasePdfService $pdfService)
+    {
+        $invoice = Invoice::findOrFail($id);
+        $download = $request->boolean('download');
+
+        return $pdfService->generatePurchasePdf($invoice, $download);
     }
 
     public function show($id)
