@@ -442,10 +442,10 @@ class FinanzasController extends Controller
 
                 $invoice = null;
                 if ($invId) {
-                    $invoice = \App\Models\Invoice\Invoice::with(['invoice_items', 'expenseDetails', 'supplier', 'attachments'])->find($invId);
+                    $invoice = \App\Models\Invoice\Invoice::with(['invoice_items', 'expenseDetails', 'supplier', 'attachments', 'financeRecords', 'accountPayable'])->find($invId);
                 }
                 if (!$invoice && $invNumber) {
-                    $invoice = \App\Models\Invoice\Invoice::with(['invoice_items', 'expenseDetails', 'supplier', 'attachments'])->where('invoice_number', $invNumber)->first();
+                    $invoice = \App\Models\Invoice\Invoice::with(['invoice_items', 'expenseDetails', 'supplier', 'attachments', 'financeRecords', 'accountPayable'])->where('invoice_number', $invNumber)->first();
                 }
 
                 if ($invoice) {
@@ -455,48 +455,43 @@ class FinanzasController extends Controller
                     $party = [
                         'type' => 'supplier',
                         'name' => $invoice->supplier?->name ?? 'Proveedor',
-                        'document' => $invoice->supplier?->ruc ?? '-',
+                        'document' => $invoice->supplier?->ruc ?: ($invoice->supplier?->tax_id ?? '-'),
                         'phone' => $invoice->supplier?->phone ?? '-',
                         'email' => $invoice->supplier?->email ?? '-',
                     ];
+
+                    // Usar PurchasePdfService como fuente única de verdad:
+                    // - Excluye ítems de terceros en facturas compartidas
+                    // - Evita duplicar invoice_items con expense_details (GASTO)
+                    // - Recalcula Subtotal, IVA y Total exclusivamente del taller
+                    $summary = app(\App\Services\Purchases\PurchasePdfService::class)->getWorkshopSummary($invoice);
+
                     $totals = [
-                        'subtotal' => (float)$invoice->subtotal,
-                        'discount' => (float)$invoice->discount,
-                        'tax' => (float)$invoice->tax,
-                        'total' => (float)$invoice->total,
+                        'subtotal' => (float) $summary['workshop_subtotal'],
+                        'discount' => round((float) collect($summary['lines'])->sum('discount'), 2),
+                        'tax' => (float) $summary['workshop_tax'],
+                        'total' => (float) $summary['workshop_total'],
+                        'is_shared' => (bool) $summary['is_shared'],
+                        'original_subtotal' => (float) $summary['original_subtotal'],
+                        'original_tax' => (float) $summary['original_tax'],
+                        'original_total' => (float) $summary['original_total'],
+                        'excluded_items_count' => (int) $summary['excluded_count'],
                     ];
-                    foreach ($invoice->invoice_items as $it) {
+
+                    foreach ($summary['lines'] as $idx => $line) {
                         $items[] = [
-                            'id' => $it->id,
-                            'code' => $it->code ?: '-',
-                            'description' => $it->description,
-                            'quantity' => (float)$it->quantity,
-                            'unit_price' => (float)$it->unit_price,
-                            'discount' => (float)($it->discount ?? 0),
-                            'tax' => (float)($it->tax ?? 0),
-                            'total' => (float)$it->total,
-                            'item_type' => (int)$it->item_type,
-                            'usage_type' => $it->usage_type ?: 'commercial_product',
-                            'is_service' => ((int)$it->item_type === 2),
+                            'id' => 'inv_line_' . $invoice->id . '_' . $idx,
+                            'code' => $line['code'] ?: '-',
+                            'description' => $line['description'],
+                            'quantity' => (float) $line['quantity'],
+                            'unit_price' => (float) $line['unit_price'],
+                            'discount' => (float) $line['discount'],
+                            'tax' => (float) $line['tax'],
+                            'total' => (float) $line['total'],
+                            'item_type' => (int) ($line['item_type'] ?? 1),
+                            'usage_type' => $line['usage_type'] ?: ((int) ($line['item_type'] ?? 1) === 2 ? 'workshop_consumable' : ((int) ($line['item_type'] ?? 1) === 3 ? 'workshop_stock_unit' : 'commercial_product')),
+                            'is_service' => false,
                         ];
-                    }
-                    foreach ($invoice->expenseDetails as $exp) {
-                        $expTotal = (float)($exp->total ?? $exp->amount ?? 0);
-                        if ($expTotal > 0 || count($invoice->invoice_items) === 0) {
-                            $items[] = [
-                                'id' => 'exp_' . $exp->id,
-                                'code' => 'GASTO',
-                                'description' => $exp->description ?: ($exp->category ?? 'Gasto general'),
-                                'quantity' => 1,
-                                'unit_price' => $expTotal,
-                                'discount' => 0,
-                                'tax' => 0,
-                                'total' => $expTotal,
-                                'item_type' => 2,
-                                'usage_type' => 'workshop_consumable',
-                                'is_service' => true,
-                            ];
-                        }
                     }
                 } else if ($financeRecord) {
                     $sourceType = 'expense';
@@ -886,6 +881,62 @@ class FinanzasController extends Controller
             }
 
             // Calcular totales/resumen dinámicos
+            // Resolver facturas de compra vinculadas en bloque (sin N+1) para abrir directamente el VDialog PDF SRI
+            $expenseInvoiceNumbers = $movements
+                ->filter(fn ($m) => $m->type === 'expense' && !empty($m->invoice_number))
+                ->pluck('invoice_number')
+                ->unique()
+                ->values()
+                ->all();
+
+            $expenseInvoiceIds = $movements
+                ->filter(fn ($m) => $m->type === 'expense' && is_array($m->metadata) && !empty($m->metadata['invoice_id']))
+                ->map(fn ($m) => (int) $m->metadata['invoice_id'])
+                ->unique()
+                ->values()
+                ->all();
+
+            $invoicesByNumber = collect();
+            $invoicesById = collect();
+            if (!empty($expenseInvoiceNumbers) || !empty($expenseInvoiceIds)) {
+                $matchedInvoices = \App\Models\Invoice\Invoice::with('supplier')
+                    ->where(function ($q) use ($expenseInvoiceNumbers, $expenseInvoiceIds) {
+                        if (!empty($expenseInvoiceNumbers)) {
+                            $q->whereIn('invoice_number', $expenseInvoiceNumbers);
+                        }
+                        if (!empty($expenseInvoiceIds)) {
+                            $q->orWhereIn('id', $expenseInvoiceIds);
+                        }
+                    })
+                    ->get();
+
+                $invoicesById = $matchedInvoices->keyBy('id');
+                $invoicesByNumber = $matchedInvoices->keyBy('invoice_number');
+            }
+
+            foreach ($movements as $movement) {
+                $linkedInvoice = null;
+                if ($movement->type === 'expense') {
+                    $metaInvId = is_array($movement->metadata) ? ($movement->metadata['invoice_id'] ?? null) : null;
+                    if ($metaInvId && $invoicesById->has((int) $metaInvId)) {
+                        $linkedInvoice = $invoicesById->get((int) $metaInvId);
+                    } elseif (!empty($movement->invoice_number) && $invoicesByNumber->has($movement->invoice_number)) {
+                        $linkedInvoice = $invoicesByNumber->get($movement->invoice_number);
+                    }
+                }
+
+                $movement->purchase_invoice = $linkedInvoice ? [
+                    'id' => $linkedInvoice->id,
+                    'invoice_number' => $linkedInvoice->invoice_number,
+                    'document_type' => $linkedInvoice->document_type ?: 'invoice',
+                    'supplier' => $linkedInvoice->supplier ? [
+                        'id' => $linkedInvoice->supplier->id,
+                        'name' => $linkedInvoice->supplier->name,
+                        'ruc' => $linkedInvoice->supplier->ruc ?: $linkedInvoice->supplier->tax_id,
+                    ] : null,
+                ] : null;
+            }
+
             $totalIncome = (float) $movements->where('type', 'income')->sum('amount');
             $totalExpense = (float) $movements->where('type', 'expense')->sum('amount');
             $totalTransfer = (float) $movements->where('type', 'transfer')->sum('amount');
