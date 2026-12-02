@@ -666,7 +666,12 @@
 
     @if ($isSharedFiltered)
         <div class="workshop-filter-note">
-            <strong>Detalle Exclusivo del Taller:</strong> Este comprobante muestra únicamente los rubros correspondientes a los gastos y adquisiciones del taller (se excluyeron {{ $excludedThirdPartyCount }} ítem(s) de terceros) con Subtotal, IVA y Total recalculados exactamente sobre los rubros incluidos.
+            <strong>Detalle Exclusivo del Taller:</strong>
+            @if ($excludedThirdPartyCount > 0)
+                Este comprobante muestra únicamente los rubros correspondientes a los gastos y adquisiciones del taller (se excluyeron {{ $excludedThirdPartyCount }} ítem(s) de terceros) con Subtotal, IVA y Total recalculados exactamente sobre los rubros incluidos.
+            @else
+                Comprobante compartido: Subtotal, IVA y Total reflejan únicamente el monto correspondiente a los gastos asumidos por el taller.
+            @endif
         </div>
     @endif
 
@@ -746,7 +751,13 @@
                             @if ($isSharedFiltered)
                                 <tr>
                                     <td class="info-label">Nota Contable:</td>
-                                    <td class="info-val">Factura compartida: excluye {{ $excludedThirdPartyCount }} rubro(s) asumido(s) por terceros.</td>
+                                    <td class="info-val">
+                                        @if ($excludedThirdPartyCount > 0)
+                                            Factura compartida: excluye {{ $excludedThirdPartyCount }} rubro(s) asumido(s) por terceros.
+                                        @else
+                                            Factura compartida: refleja únicamente los valores asumidos por el taller.
+                                        @endif
+                                    </td>
                                 </tr>
                             @endif
                         </table>

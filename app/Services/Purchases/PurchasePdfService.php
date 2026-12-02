@@ -28,6 +28,123 @@ class PurchasePdfService
     }
 
     /**
+     * Calcula el resumen de si la factura es compartida y los montos del taller vs. originales.
+     * Reutilizado tanto por el listado de compras (InvoiceResource) como por el generador PDF SRI.
+     */
+    public function getWorkshopSummary(Invoice $invoice): array
+    {
+        $invoice->loadMissing([
+            'invoice_items',
+            'expenseDetails',
+            'financeRecords',
+            'accountPayable',
+        ]);
+
+        $originalSubtotal = round((float) $invoice->subtotal, 2);
+        $originalTax = round((float) $invoice->tax, 2);
+        $originalTotal = round((float) $invoice->total, 2);
+
+        $resolved = $this->resolveWorkshopLines($invoice);
+        $lines = $resolved['lines'];
+        $excludedCount = (int) $resolved['excluded_count'];
+        $sharedTargetTotal = $resolved['shared_target_total'] ?? null;
+        $sharedOriginalTotal = $resolved['shared_original_total'] ?? null;
+
+        if ($sharedOriginalTotal !== null && $sharedOriginalTotal > $originalTotal) {
+            $originalTotal = round((float) $sharedOriginalTotal, 2);
+        }
+
+        // Si hubo ítems de terceros excluidos explícitamente (is_for_colleague o detección exacta)
+        if ($excludedCount > 0) {
+            $subConIva = 0.0;
+            $sub0 = 0.0;
+            $totDisc = 0.0;
+            $totIva = 0.0;
+
+            foreach ($lines as $line) {
+                if ((float) $line['tax'] > 0.001) {
+                    $subConIva += (float) $line['subtotal'];
+                } else {
+                    $sub0 += (float) $line['subtotal'];
+                }
+                $totDisc += (float) $line['discount'];
+                $totIva += (float) $line['tax'];
+            }
+
+            $workshopSubtotal = round($subConIva + $sub0, 2);
+            $workshopTax = round($totIva, 2);
+            $workshopTotal = round($workshopSubtotal + $workshopTax, 2);
+
+            // Asegurar que original_* refleje el total completo de todos los ítems si la tabla invoices guardó menos
+            $allItemsSub = round((float) $invoice->invoice_items->sum('subtotal'), 2);
+            $allItemsTax = $invoice->document_type === Invoice::DOC_SALE_NOTE
+                ? 0.00
+                : round((float) $invoice->invoice_items->sum('tax'), 2);
+            $allItemsTot = round($allItemsSub + $allItemsTax, 2);
+
+            if ($allItemsTot > $originalTotal + 0.01) {
+                $originalSubtotal = $allItemsSub;
+                $originalTax = $allItemsTax;
+                $originalTotal = $allItemsTot;
+            }
+
+            return [
+                'is_shared' => true,
+                'excluded_count' => $excludedCount,
+                'workshop_subtotal' => $workshopSubtotal,
+                'workshop_tax' => $workshopTax,
+                'workshop_total' => $workshopTotal,
+                'original_subtotal' => $originalSubtotal,
+                'original_tax' => $originalTax,
+                'original_total' => $originalTotal,
+                'lines' => $lines,
+            ];
+        }
+
+        // Caso factura compartida por monto fijo (sin ítems individuales desmarcados)
+        if ($sharedTargetTotal !== null && ($originalTotal - $sharedTargetTotal) > 0.05) {
+            $workshopTotal = round((float) $sharedTargetTotal, 2);
+            $isTaxed = $invoice->document_type !== Invoice::DOC_SALE_NOTE
+                && $originalTax > 0.001
+                && $originalSubtotal > 0.001;
+
+            if ($isTaxed) {
+                $rate = $originalTax / $originalSubtotal;
+                $workshopSubtotal = round($workshopTotal / (1 + $rate), 2);
+                $workshopTax = round($workshopTotal - $workshopSubtotal, 2);
+            } else {
+                $workshopSubtotal = $workshopTotal;
+                $workshopTax = 0.00;
+            }
+
+            return [
+                'is_shared' => true,
+                'excluded_count' => 0,
+                'workshop_subtotal' => $workshopSubtotal,
+                'workshop_tax' => $workshopTax,
+                'workshop_total' => $workshopTotal,
+                'original_subtotal' => $originalSubtotal,
+                'original_tax' => $originalTax,
+                'original_total' => $originalTotal,
+                'lines' => $lines,
+            ];
+        }
+
+        // Factura normal (100% del taller)
+        return [
+            'is_shared' => false,
+            'excluded_count' => 0,
+            'workshop_subtotal' => $originalSubtotal,
+            'workshop_tax' => $originalTax,
+            'workshop_total' => $originalTotal,
+            'original_subtotal' => $originalSubtotal,
+            'original_tax' => $originalTax,
+            'original_total' => $originalTotal,
+            'lines' => $lines,
+        ];
+    }
+
+    /**
      * Construye todos los datos estructurados para el RIDE de compra del SRI.
      */
     public function buildPdfData(Invoice $invoice): array
@@ -45,10 +162,10 @@ class PurchasePdfService
         $sucursal = $invoice->sucursal ?? Sucursale::first();
 
         // 1. Filtrar ítems que pertenecen exclusivamente al taller (excluir terceros)
-        $resolved = $this->resolveWorkshopLines($invoice);
-        $lines = $resolved['lines'];
-        $excludedThirdPartyCount = $resolved['excluded_count'];
-        $isSharedFiltered = $excludedThirdPartyCount > 0;
+        $summary = $this->getWorkshopSummary($invoice);
+        $lines = $summary['lines'];
+        $excludedThirdPartyCount = $summary['excluded_count'];
+        $isSharedFiltered = $summary['is_shared'];
 
         // 2. Recalcular totales estrictamente a partir de las líneas incluidas del taller
         $subtotalConIva = 0.0;
@@ -77,6 +194,20 @@ class PurchasePdfService
         $totalDescuento = round($totalDescuento, 2);
         $totalIva = round($totalIva, 2);
         $valorTotal = round($subtotalSinImpuestos + $totalIva, 2);
+
+        // Si fue factura compartida por monto fijo sin ítems individuales excluidos, usar el cálculo del taller
+        if ($isSharedFiltered && $excludedThirdPartyCount === 0) {
+            $subtotalSinImpuestos = $summary['workshop_subtotal'];
+            $totalIva = $summary['workshop_tax'];
+            $valorTotal = $summary['workshop_total'];
+            if ($totalIva > 0.001) {
+                $subtotalConIva = $subtotalSinImpuestos;
+                $subtotal0 = 0.00;
+            } else {
+                $subtotalConIva = 0.00;
+                $subtotal0 = $subtotalSinImpuestos;
+            }
+        }
 
         // Detectar tarifa de IVA predominante (15%, 12%, 5%, etc.)
         $ivaPercentage = 15;
@@ -181,11 +312,18 @@ class PurchasePdfService
             $excludedCount = $allItems->count() - $filtered->count();
 
             // 2) Respaldo para facturas compartidas registradas antes de activar is_for_colleague
+            $sharedTargetTotal = null;
+            $sharedOriginalTotal = null;
             if ($excludedCount === 0) {
-                $legacyExcludedIds = $this->detectLegacyThirdPartyItemIds($invoice, $filtered);
-                if (!empty($legacyExcludedIds)) {
-                    $filtered = $filtered->reject(fn ($it) => in_array($it->id, $legacyExcludedIds, true))->values();
-                    $excludedCount = count($legacyExcludedIds);
+                $sharedInfo = $this->detectSharedTargets($invoice);
+                if ($sharedInfo !== null) {
+                    $sharedTargetTotal = $sharedInfo['taller_target'];
+                    $sharedOriginalTotal = $sharedInfo['full_total'];
+                    $legacyExcludedIds = $this->detectLegacyThirdPartyItemIds($invoice, $filtered, $sharedInfo);
+                    if (!empty($legacyExcludedIds)) {
+                        $filtered = $filtered->reject(fn ($it) => in_array($it->id, $legacyExcludedIds, true))->values();
+                        $excludedCount = count($legacyExcludedIds);
+                    }
                 }
             }
 
@@ -223,6 +361,8 @@ class PurchasePdfService
             return [
                 'lines' => $lines,
                 'excluded_count' => $excludedCount,
+                'shared_target_total' => $sharedTargetTotal,
+                'shared_original_total' => $sharedOriginalTotal,
             ];
         }
 
@@ -321,24 +461,52 @@ class PurchasePdfService
     }
 
     /**
-     * Detecta ítems de terceros en facturas compartidas guardadas antes de activar la columna is_for_colleague.
+     * Detecta si existe información de factura compartida en FinanceRecord o AccountPayable.
      */
-    private function detectLegacyThirdPartyItemIds(Invoice $invoice, Collection $items): array
+    private function detectSharedTargets(Invoice $invoice): ?array
     {
         $sharedRecord = ($invoice->financeRecords ?? collect())->first(function ($fr) {
             return is_string($fr->description) && stripos($fr->description, 'Comprobante Compartido:') !== false;
         });
 
-        if (!$sharedRecord) {
+        if ($sharedRecord && preg_match('/Comprobante Compartido:\s*Taller\s*\$([0-9.,]+)\s*\/\s*Total\s*\$([0-9.,]+)/i', $sharedRecord->description, $m)) {
+            $tallerTarget = (float) str_replace(',', '', $m[1]);
+            $fullTotal = (float) str_replace(',', '', $m[2]);
+            if (($fullTotal - $tallerTarget) > 0.05) {
+                return [
+                    'taller_target' => round($tallerTarget, 2),
+                    'full_total' => round($fullTotal, 2),
+                ];
+            }
+        }
+
+        // Factura compartida a crédito: AccountPayable guarda el monto asumido por el taller
+        if ($invoice->accountPayable) {
+            $payableAmt = round((float) $invoice->accountPayable->total_amount, 2);
+            $invTotal = round((float) $invoice->total, 2);
+            if ($payableAmt > 0 && ($invTotal - $payableAmt) > 0.05) {
+                return [
+                    'taller_target' => $payableAmt,
+                    'full_total' => $invTotal,
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Detecta ítems de terceros en facturas compartidas guardadas antes de activar la columna is_for_colleague.
+     */
+    private function detectLegacyThirdPartyItemIds(Invoice $invoice, Collection $items, ?array $sharedInfo = null): array
+    {
+        $sharedInfo = $sharedInfo ?? $this->detectSharedTargets($invoice);
+        if ($sharedInfo === null) {
             return [];
         }
 
-        if (!preg_match('/Comprobante Compartido:\s*Taller\s*\$([0-9.,]+)\s*\/\s*Total\s*\$([0-9.,]+)/i', $sharedRecord->description, $m)) {
-            return [];
-        }
-
-        $tallerTarget = (float) str_replace(',', '', $m[1]);
-        $fullTotal = (float) str_replace(',', '', $m[2]);
+        $tallerTarget = $sharedInfo['taller_target'];
+        $fullTotal = $sharedInfo['full_total'];
         $tercerosTarget = round($fullTotal - $tallerTarget, 2);
 
         if ($tercerosTarget <= 0.05) {

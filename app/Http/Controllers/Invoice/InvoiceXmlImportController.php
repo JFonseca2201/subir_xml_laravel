@@ -27,7 +27,8 @@ class InvoiceXmlImportController extends Controller
         $page = $request->get('page', 1);
         $per_page = $request->get('per_page', 10);
 
-        $invoices = Invoice::filterAdvance($search, $start_date, $end_date, $supplier)
+        $invoices = Invoice::with(['supplier', 'invoice_items', 'expenseDetails', 'financeRecords', 'accountPayable'])
+            ->filterAdvance($search, $start_date, $end_date, $supplier)
             ->orderBy('id', 'desc')
             ->paginate($per_page, ['*'], 'page', $page);
 
