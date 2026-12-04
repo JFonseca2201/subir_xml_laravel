@@ -180,9 +180,13 @@ class DistributorCatalogPdfController extends Controller
                 $tokens = [mb_strtolower($searchTerm)];
             }
 
-            $allMatches = [];
+            $exactMatches = [];
+            $partialMatches = [];
+            $tokenCount = count($tokens);
+            $escapedWords = array_map(fn($w) => preg_quote(trim($w), '/'), $tokens);
+            $highlightPattern = '/(' . implode('|', $escapedWords) . ')/iu';
 
-            // Buscar dentro de los archivos de índice independientes en disco
+            // Buscar dentro de los archivos de índice independientes en disco (1 fila = 1 producto individual, sin agrupar)
             foreach ($catalogs as $catalog) {
                 if (!$catalog->index_path || !Storage::disk('public')->exists($catalog->index_path)) {
                     continue;
@@ -195,6 +199,8 @@ class DistributorCatalogPdfController extends Controller
                     continue;
                 }
 
+                $fileUrl = $catalog->file_url;
+
                 foreach ($indexData['pages'] as $pageItem) {
                     $pageText = $pageItem['text'] ?? '';
                     if (empty($pageText)) {
@@ -203,41 +209,95 @@ class DistributorCatalogPdfController extends Controller
 
                     $lowerPageText = mb_strtolower($pageText);
 
-                    // Verificar coincidencia de todos los tokens buscados
-                    $matchesAll = true;
+                    // Filtro rápido a nivel de página: omitir páginas que no contienen los tokens
+                    $matchesAllOnPage = true;
                     foreach ($tokens as $token) {
                         if (mb_strpos($lowerPageText, $token) === false) {
-                            $matchesAll = false;
+                            $matchesAllOnPage = false;
                             break;
                         }
                     }
 
-                    if ($matchesAll) {
-                        $snippetData = $this->generateSnippetLines($pageText, $searchTerm);
-                        $fileUrl = $catalog->file_url;
-                        $pageNumber = $pageItem['page'];
-                        // Usar la línea con mayor coincidencia para extraer el precio de referencia exacto
-                        $price = $this->detectPrice($snippetData['best_line'] ?: $pageText, $searchTerm);
-                        // Extraer código de producto / referencia / SKU de la mejor línea coincidente
-                        $code = $this->extractProductCode($snippetData['best_line'] ?: $pageText);
+                    if (!$matchesAllOnPage) {
+                        continue;
+                    }
 
-                        $allMatches[] = [
-                            'id'            => "cat_{$catalog->id}_p_{$pageNumber}",
+                    $pageNumber = $pageItem['page'];
+                    $rawLines = preg_split('/\r\n|\r|\n/', $pageText);
+                    $seenLines = [];
+                    $lineIdx = 0;
+
+                    foreach ($rawLines as $rawLine) {
+                        $line = trim(preg_replace('/[ \t]+/', ' ', $rawLine));
+                        if ($line === '' || isset($seenLines[$line])) {
+                            continue;
+                        }
+
+                        $lowerLine = mb_strtolower($line);
+                        $matchedTokens = 0;
+                        $score = 0;
+
+                        foreach ($tokens as $token) {
+                            if (mb_strpos($lowerLine, $token) !== false) {
+                                $matchedTokens++;
+                                $score += 20;
+                            }
+                        }
+
+                        if ($matchedTokens === 0) {
+                            continue;
+                        }
+
+                        if (mb_strpos($lowerLine, mb_strtolower($searchTerm)) !== false) {
+                            $score += 60;
+                        }
+
+                        $isExactLine = ($matchedTokens === $tokenCount);
+                        $isPartialLine = ($tokenCount >= 2 && $matchedTokens >= max(2, $tokenCount - 1));
+
+                        if (!$isExactLine && !$isPartialLine) {
+                            continue;
+                        }
+
+                        $seenLines[$line] = true;
+                        $lineIdx++;
+
+                        $safeLine = htmlspecialchars($line, ENT_QUOTES, 'UTF-8');
+                        $highlighted = preg_replace($highlightPattern, '<span class="catalog-highlight">$1</span>', $safeLine);
+
+                        $itemRecord = [
+                            'id'            => "cat_{$catalog->id}_p_{$pageNumber}_l_{$lineIdx}",
                             'catalog_id'    => $catalog->id,
                             'supplier_id'   => $catalog->supplier_id,
                             'supplier_name' => $catalog->supplier_name,
                             'catalog_title' => $catalog->title ?: $catalog->file_name,
                             'file_name'     => $catalog->file_name,
                             'page_number'   => $pageNumber,
-                            'code'          => $code,
-                            'price'         => $price,
-                            'snippet'       => $snippetData['snippet'],
+                            'code'          => $this->extractProductCode($line),
+                            'price'         => $this->detectPrice($line, $searchTerm),
+                            'snippet'       => '<div class="pdf-snippet-line">' . $highlighted . '</div>',
                             'pdf_url'       => "{$fileUrl}#page={$pageNumber}",
                             'created_at'    => $catalog->created_at?->format('Y-m-d H:i:s'),
+                            '_score'        => $score,
                         ];
+
+                        if ($isExactLine) {
+                            $exactMatches[] = $itemRecord;
+                        } else {
+                            $partialMatches[] = $itemRecord;
+                        }
                     }
                 }
             }
+
+            // Priorizar coincidencias exactas por línea (1 producto = 1 fila). Usar parciales solo si no hubo exactas.
+            $allMatches = !empty($exactMatches) ? $exactMatches : $partialMatches;
+
+            // Quitar campo interno _score antes de responder
+            $allMatches = array_map(function ($row) {
+                unset($row['_score']);
+                return $row;
+            }, $allMatches);
 
             $total = count($allMatches);
             $lastPage = max(1, (int) ceil($total / $perPage));
@@ -460,7 +520,7 @@ class DistributorCatalogPdfController extends Controller
         }
 
         if (empty($cleanLines)) {
-            return ['snippet' => '', 'best_line' => ''];
+            return ['snippet' => '', 'best_line' => '', 'lines' => [], 'more_count' => 0];
         }
 
         $tokens = array_filter(
@@ -508,9 +568,18 @@ class DistributorCatalogPdfController extends Controller
         if (empty($scoredLines)) {
             $firstLines = array_slice($cleanLines, 0, 3);
             $safe = array_map(fn($l) => htmlspecialchars($l, ENT_QUOTES, 'UTF-8'), $firstLines);
+            $fallbackItems = array_map(fn($l) => [
+                'html'  => htmlspecialchars($l, ENT_QUOTES, 'UTF-8'),
+                'text'  => $l,
+                'code'  => $this->extractProductCode($l),
+                'price' => $this->detectPrice($l, $searchTerm),
+            ], $firstLines);
+
             return [
-                'snippet'   => implode('<br>', $safe),
-                'best_line' => $cleanLines[0] ?? ''
+                'snippet'    => implode('<br>', $safe),
+                'best_line'  => $cleanLines[0] ?? '',
+                'lines'      => $fallbackItems,
+                'more_count' => 0,
             ];
         }
 
@@ -555,10 +624,18 @@ class DistributorCatalogPdfController extends Controller
         $pattern = '/(' . implode('|', $escapedWords) . ')/iu';
 
         $formattedLines = [];
+        $structuredLines = [];
         foreach ($uniqueLines as $item) {
             $safe = htmlspecialchars($item['line'], ENT_QUOTES, 'UTF-8');
             $highlighted = preg_replace($pattern, '<span class="catalog-highlight">$1</span>', $safe);
             $formattedLines[] = '<div class="pdf-snippet-line">' . $highlighted . '</div>';
+
+            $structuredLines[] = [
+                'html'  => $highlighted,
+                'text'  => $item['line'],
+                'code'  => $this->extractProductCode($item['line']),
+                'price' => $this->detectPrice($item['line'], $searchTerm),
+            ];
         }
 
         if ($moreCount > 0) {
@@ -566,8 +643,10 @@ class DistributorCatalogPdfController extends Controller
         }
 
         return [
-            'snippet'   => implode("\n", $formattedLines),
-            'best_line' => $bestLine
+            'snippet'    => implode("\n", $formattedLines),
+            'best_line'  => $bestLine,
+            'lines'      => $structuredLines,
+            'more_count' => $moreCount,
         ];
     }
 
@@ -599,6 +678,10 @@ class DistributorCatalogPdfController extends Controller
         // 1. Medidas de neumáticos / llantas (ej: 185 60 R 14, 195/55 R 15, LT 235 75 R 15)
         if (preg_match('/(?:^|\s)(?:LT\s*)?([0-9]{3})\s*(?:\/|\s)\s*([0-9]{2})\s*R\s*([0-9]{2}(?:\.[0-9])?)/i', $line, $m)) {
             return "{$m[1]}/{$m[2]} R{$m[3]}";
+        }
+        // 1b. Medidas de neumáticos con rin al inicio (ej: NR15 195/55 ..., PR15 185/55 ..., R15 195/55 ...)
+        if (preg_match('/(?:^|\s)[A-Z]{0,2}R\s*([0-9]{2}(?:\.[0-9])?)\s+([0-9]{3})\s*\/\s*([0-9]{2})/i', $line, $m)) {
+            return "{$m[2]}/{$m[3]} R{$m[1]}";
         }
         if (preg_match('/(?:^|\s)(?:LT\s*)?([0-9]{1,2}(?:\.[0-9]+)?)\s*R\s*([0-9]{2}(?:\.[0-9])?)/i', $line, $m)) {
             return "{$m[1]} R{$m[2]}";
