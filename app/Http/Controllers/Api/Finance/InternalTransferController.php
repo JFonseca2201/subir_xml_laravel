@@ -186,8 +186,8 @@ class InternalTransferController extends Controller
                 $toAccount->updateBalance($validated['amount'], 0);   // 0 = Ingreso
 
                 $userId = auth('api')->id() ?? auth()->id() ?? \App\Models\User::first()?->id ?? 1;
-                $fromPaymentMethod = ($fromAccount->type === 'cash' || str_contains(strtolower($fromAccount->name), 'caja')) ? 'cash' : 'transfer';
-                $toPaymentMethod = ($toAccount->type === 'cash' || str_contains(strtolower($toAccount->name), 'caja')) ? 'cash' : 'transfer';
+                $fromPaymentMethod = ($fromAccount->type === 'cash' || strtolower((string) $fromAccount->code) === 'caja_chica') ? 'cash' : 'transfer';
+                $toPaymentMethod = ($toAccount->type === 'cash' || strtolower((string) $toAccount->code) === 'caja_chica') ? 'cash' : 'transfer';
 
                 // Crear FinanceRecord para la cuenta de origen (Egreso)
                 $financeRecordFrom = FinanceRecord::create([
@@ -307,12 +307,15 @@ class InternalTransferController extends Controller
                 ]
             );
 
+            $newFromPaymentMethod = ($newFromAccount->type === 'cash' || strtolower((string) $newFromAccount->code) === 'caja_chica') ? 'cash' : 'transfer';
+            $newToPaymentMethod = ($newToAccount->type === 'cash' || strtolower((string) $newToAccount->code) === 'caja_chica') ? 'cash' : 'transfer';
+
             // Actualizar FinanceRecord de Origen (Egreso)
             $financeRecordFrom = FinanceRecord::where('invoice_number', 'TRANSFER-OUT-' . $transfer->id)->first();
             if ($financeRecordFrom) {
                 $financeRecordFrom->update([
                     'account_id' => $newFromAccount->id,
-                    'payment_method' => $newFromAccount->id === 1 ? 'cash' : 'transfer',
+                    'payment_method' => $newFromPaymentMethod,
                     'amount' => $validated['amount'],
                     'description' => "Transferencia interna enviada a {$newToAccount->name}: " . ($validated['description'] ?? 'Sin descripción'),
                     'entry_date' => $entryDate,
@@ -323,7 +326,7 @@ class InternalTransferController extends Controller
                     'finance_record_id' => $financeRecordFrom->id,
                     'account_id' => $newFromAccount->id,
                     'amount' => $validated['amount'],
-                    'payment_method' => $newFromAccount->id === 1 ? 'cash' : 'transfer',
+                    'payment_method' => $newFromPaymentMethod,
                 ]);
             }
 
@@ -332,7 +335,7 @@ class InternalTransferController extends Controller
             if ($financeRecordTo) {
                 $financeRecordTo->update([
                     'account_id' => $newToAccount->id,
-                    'payment_method' => $newToAccount->id === 1 ? 'cash' : 'transfer',
+                    'payment_method' => $newToPaymentMethod,
                     'amount' => $validated['amount'],
                     'description' => "Transferencia interna recibida de {$newFromAccount->name}: " . ($validated['description'] ?? 'Sin descripción'),
                     'entry_date' => $entryDate,
@@ -343,7 +346,7 @@ class InternalTransferController extends Controller
                     'finance_record_id' => $financeRecordTo->id,
                     'account_id' => $newToAccount->id,
                     'amount' => $validated['amount'],
-                    'payment_method' => $newToAccount->id === 1 ? 'cash' : 'transfer',
+                    'payment_method' => $newToPaymentMethod,
                 ]);
             }
 

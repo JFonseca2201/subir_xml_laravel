@@ -142,12 +142,31 @@ class SupplierReconciliationController extends Controller
                 // 2. Crear el registro financiero principal del egreso
                 $financeRecord = FinanceRecord::create([
                     'type' => FinanceRecord::TYPE_EXPENSE,
+                    'account_id' => $account->id,
+                    'payment_method' => $paymentMethod,
                     'amount' => $actualPayment,
                     'description' => "Pago conciliado a proveedor: {$supplier->name} (Ref: {$reference})",
                     'invoice_number' => $reference,
                     'user_id' => auth('api')->id() ?? auth()->id() ?? \App\Models\User::first()?->id ?? 1,
                     'entry_date' => $paymentDate,
                 ]);
+
+                // 2.1 Registrar el movimiento financiero para mantener trazabilidad con financial_movements
+                $financeRecord->registerMovement(
+                    $account->id,
+                    'expense',
+                    $actualPayment,
+                    $financeRecord->description,
+                    $paymentDate,
+                    [
+                        'finance_record_id' => $financeRecord->id,
+                        'record_type' => FinanceRecord::TYPE_EXPENSE,
+                        'supplier_id' => $supplier->id,
+                        'invoice_number' => $reference,
+                        'reconciliation_ref' => $reference,
+                        'payment_method' => $paymentMethod,
+                    ]
+                );
 
                 // 3. Procesar cada factura seleccionada y liquidar saldos
                 $appliedInvoices = [];
@@ -238,12 +257,30 @@ class SupplierReconciliationController extends Controller
                         // Registrar ingreso financiero por devolución
                         $refundRecord = FinanceRecord::create([
                             'type' => FinanceRecord::TYPE_INCOME,
+                            'account_id' => $refundAccount->id,
+                            'payment_method' => 'transfer',
                             'amount' => $difference,
                             'description' => "Reembolso/Devolución de excedente de pago: {$supplier->name} (Ref: {$reference})",
                             'invoice_number' => 'DEV-' . $reference,
                             'user_id' => auth('api')->id() ?? auth()->id() ?? \App\Models\User::first()?->id ?? 1,
                             'entry_date' => $paymentDate,
                         ]);
+
+                        $refundRecord->registerMovement(
+                            $refundAccount->id,
+                            'income',
+                            $difference,
+                            $refundRecord->description,
+                            $paymentDate,
+                            [
+                                'finance_record_id' => $refundRecord->id,
+                                'record_type' => FinanceRecord::TYPE_INCOME,
+                                'supplier_id' => $supplier->id,
+                                'invoice_number' => 'DEV-' . $reference,
+                                'reconciliation_ref' => $reference,
+                                'payment_method' => 'Transferencia / Devolución',
+                            ]
+                        );
 
                         PaymentDistribution::create([
                             'finance_record_id' => $refundRecord->id,

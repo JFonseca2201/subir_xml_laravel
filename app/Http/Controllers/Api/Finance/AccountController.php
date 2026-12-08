@@ -56,9 +56,21 @@ class AccountController extends Controller
             'is_system' => 'boolean',
         ]);
 
-        $account->update($validated);
+        return DB::transaction(function () use ($account, $validated) {
+            $oldInitial = (float) ($account->initial_balance ?? 0);
+            $newInitial = array_key_exists('initial_balance', $validated) && $validated['initial_balance'] !== null
+                ? (float) $validated['initial_balance']
+                : $oldInitial;
 
-        return response()->json($account);
+            $account->update($validated);
+
+            $delta = round($newInitial - $oldInitial, 2);
+            if (abs($delta) > 0.001) {
+                $account->increment('saldo_actual', $delta);
+            }
+
+            return response()->json($account->fresh());
+        });
     }
 
     public function destroy(Account $account)

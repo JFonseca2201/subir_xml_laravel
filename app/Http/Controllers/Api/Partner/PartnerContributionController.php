@@ -88,6 +88,19 @@ class PartnerContributionController extends Controller
                 'payment_method' => $paymentMethod,
             ]);
 
+            $financeRecord->registerMovement(
+                $account->id,
+                'income',
+                $validated['amount'],
+                $financeRecord->description,
+                $validated['contribution_date'],
+                [
+                    'finance_record_id' => $financeRecord->id,
+                    'partner_contribution_id' => $contribution->id,
+                    'partner_id' => $validated['partner_id'],
+                ]
+            );
+
             DB::commit();
 
             return response()->json(
@@ -126,8 +139,9 @@ class PartnerContributionController extends Controller
         ]);
 
         return DB::transaction(function () use ($id, $validated) {
-            // 1️⃣ Buscar aporte
+            // 1️⃣ Buscar aporte y capturar monto original ANTES de actualizar
             $contribution = PartnerContribution::findOrFail($id);
+            $oldAmount = (float) $contribution->amount;
 
             // 2️⃣ Actualizar aporte
             $contribution->update([
@@ -145,16 +159,15 @@ class PartnerContributionController extends Controller
                 ]);
             }
 
-            // 4️⃣ Actualizar FinanceRecord
+            // 4️⃣ Actualizar saldo de la cuenta y FinanceRecord
+            if ($contribution->account_id && abs((float) $validated['amount'] - $oldAmount) > 0.001) {
+                $account = Account::lockForUpdate()->findOrFail($contribution->account_id);
+                $account->decrement('saldo_actual', $oldAmount);
+                $account->increment('saldo_actual', (float) $validated['amount']);
+            }
+
             $financeRecord = FinanceRecord::where('invoice_number', 'APORTE-SOCIO-' . $contribution->id)->first();
             if ($financeRecord) {
-                // Actualizar saldo de la cuenta (revertir anterior y aplicar nuevo)
-                if ($contribution->account_id) {
-                    $account = Account::findOrFail($contribution->account_id);
-                    $account->decrement('saldo_actual', $contribution->getOriginal('amount'));
-                    $account->increment('saldo_actual', $validated['amount']);
-                }
-
                 $financeRecord->update([
                     'amount' => $validated['amount'],
                     'description' => 'Aporte de socio ID: ' . $contribution->partner_id . ' - ' . $validated['contribution_date'],
@@ -169,6 +182,19 @@ class PartnerContributionController extends Controller
                     'amount' => $validated['amount'],
                     'payment_method' => $financeRecord->payment_method,
                 ]);
+
+                $financeRecord->updateMovement(
+                    $financeRecord->account_id,
+                    'income',
+                    $validated['amount'],
+                    $financeRecord->description,
+                    $validated['contribution_date'],
+                    [
+                        'finance_record_id' => $financeRecord->id,
+                        'partner_contribution_id' => $contribution->id,
+                        'partner_id' => $contribution->partner_id,
+                    ]
+                );
             }
 
             return response()->json([
@@ -193,13 +219,16 @@ class PartnerContributionController extends Controller
             $contribution->delete();
 
             // 4️⃣ Actualizar saldo real de la cuenta y borrar FinanceRecord
+            $account_balance = null;
             if ($contribution->account_id) {
                 $account = Account::lockForUpdate()->findOrFail($contribution->account_id);
                 $account->decrement('saldo_actual', $contribution->amount);
+                $account_balance = (float) $account->fresh()->saldo_actual;
             }
 
             $financeRecord = FinanceRecord::where('invoice_number', 'APORTE-SOCIO-' . $contribution->id)->first();
             if ($financeRecord) {
+                $financeRecord->financialMovements()->delete();
                 $financeRecord->paymentDistributions()->delete();
                 $financeRecord->delete();
             }

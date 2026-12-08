@@ -59,9 +59,13 @@ class DashboardController extends Controller
             ->whereBetween('created_at', [$startOfMonth, $endOfMonth])
             ->sum('total');
 
-        // Expenses (from FinanceRecords where type = 1)
+        // Expenses (from FinanceRecords where type = 1, excluyendo transferencias internas TRANSFER-OUT-*)
         $totalExpenses = (float) FinanceRecord::where('type', FinanceRecord::TYPE_EXPENSE)
-            ->whereBetween('entry_date', [$startOfMonth, $endOfMonth])
+            ->where(function ($q) {
+                $q->whereNull('invoice_number')
+                    ->orWhere('invoice_number', 'not like', 'TRANSFER-%');
+            })
+            ->whereBetween('entry_date', [$startOfMonth->toDateString(), $endOfMonth->toDateString()])
             ->sum('amount');
 
         $monthlyBalance = $totalSales - $totalExpenses;

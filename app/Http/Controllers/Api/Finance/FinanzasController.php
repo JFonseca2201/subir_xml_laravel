@@ -54,6 +54,20 @@ class FinanzasController extends Controller
                 ]);
             }
         ])
+            ->where(function ($q) {
+                $q->where('type', '!=', 'transfer')
+                  ->orWhere(function ($tq) {
+                      $tq->where('type', 'transfer')
+                         ->where(function ($subQ) {
+                             $subQ->whereNull('metadata->direction')
+                                  ->orWhere('metadata->direction', '!=', 'in');
+                         })
+                         ->where(function ($subQ) {
+                             $subQ->whereNull('metadata->type')
+                                  ->orWhere('metadata->type', '!=', 'internal_transfer_in');
+                         });
+                  });
+            })
             ->orderBy('entry_date', 'desc')
             ->orderBy('created_at', 'desc');
 
@@ -151,9 +165,10 @@ class FinanzasController extends Controller
             ]);
         }
 
-        // 2. Calcular resumen del mes actual
-        $startOfMonth = now()->startOfMonth();
-        $endOfMonth = now()->endOfMonth();
+        // 2. Calcular resumen del mes actual (zona horaria Ecuador)
+        $nowEc = \Carbon\Carbon::now('America/Guayaquil');
+        $startOfMonth = $nowEc->copy()->startOfMonth()->toDateString();
+        $endOfMonth = $nowEc->copy()->endOfMonth()->toDateString();
 
         $monthlyIncome = (float) FinancialMovement::where('type', 'income')
             ->whereBetween('entry_date', [$startOfMonth, $endOfMonth])
@@ -163,13 +178,13 @@ class FinanzasController extends Controller
             ->whereBetween('entry_date', [$startOfMonth, $endOfMonth])
             ->sum('amount');
 
-        $currentBalance = (float) FinancialMovement::where('type', 'income')->sum('amount') -
-            FinancialMovement::where('type', 'expense')->sum('amount');
+        // Balance neto actual consolidado desde los saldos reales de tesorería (cuentas activas)
+        $currentBalance = (float) Account::where('is_active', true)->sum('saldo_actual');
 
         $summary = [
-            'monthlyIncome' => $monthlyIncome,
-            'monthlyExpense' => $monthlyExpense,
-            'currentBalance' => $currentBalance,
+            'monthlyIncome' => round($monthlyIncome, 2),
+            'monthlyExpense' => round($monthlyExpense, 2),
+            'currentBalance' => round($currentBalance, 2),
             'incomeCount' => FinancialMovement::where('type', 'income')->whereBetween('entry_date', [$startOfMonth, $endOfMonth])->count(),
             'expenseCount' => FinancialMovement::where('type', 'expense')->whereBetween('entry_date', [$startOfMonth, $endOfMonth])->count(),
         ];
@@ -937,9 +952,9 @@ class FinanzasController extends Controller
                 ] : null;
             }
 
-            $totalIncome = (float) $movements->where('type', 'income')->sum('amount');
-            $totalExpense = (float) $movements->where('type', 'expense')->sum('amount');
-            $totalTransfer = (float) $movements->where('type', 'transfer')->sum('amount');
+            $totalIncome = round((float) $movements->where('type', 'income')->sum('amount'), 2);
+            $totalExpense = round((float) $movements->where('type', 'expense')->sum('amount'), 2);
+            $totalTransfer = round((float) $movements->where('type', 'transfer')->sum('amount'), 2);
 
             return response()->json([
                 'movements' => $movements,
@@ -947,7 +962,7 @@ class FinanzasController extends Controller
                     'income' => $totalIncome,
                     'expense' => $totalExpense,
                     'transfer' => $totalTransfer,
-                    'balance' => $totalIncome - $totalExpense
+                    'balance' => round($totalIncome - $totalExpense, 2)
                 ]
             ]);
         } catch (\Exception $e) {
@@ -1121,28 +1136,98 @@ class FinanzasController extends Controller
     public function deleteMovement(int $id)
     {
         try {
-            $movement = FinancialMovement::with(['movable'])->findOrFail($id);
+            \Illuminate\Support\Facades\DB::transaction(function () use ($id) {
+                $movement = FinancialMovement::with(['movable'])->lockForUpdate()->findOrFail($id);
+                $amount = (float) $movement->amount;
 
-            if ($movement->movable) {
-                $movable = $movement->movable;
-                if ($movement->movable_type === \App\Models\Finance\PaymentDistribution::class) {
-                    $fr = $movable->financeRecord;
-                    $movable->delete();
-                    if ($fr && $fr->paymentDistributions()->count() === 0) {
-                        $fr->delete();
+                // 1. Revertir impacto contable en accounts.saldo_actual
+                if ($movement->type === 'income' && $movement->account_id) {
+                    $acc = Account::lockForUpdate()->find($movement->account_id);
+                    if ($acc) {
+                        $acc->decrement('saldo_actual', $amount);
                     }
-                } elseif ($movement->movable_type === \App\Models\Finance\FinanceRecord::class) {
-                    $movable->delete();
-                } elseif ($movement->movable_type === \App\Models\Partner\AporteCapital::class || $movement->movable_type === 'App\Models\AporteCapital') {
-                    $movable->delete();
-                }
-            }
+                } elseif ($movement->type === 'expense' && $movement->account_id) {
+                    $acc = Account::lockForUpdate()->find($movement->account_id);
+                    if ($acc) {
+                        $acc->increment('saldo_actual', $amount);
+                    }
+                } elseif ($movement->type === 'transfer') {
+                    $meta = is_array($movement->metadata) ? $movement->metadata : [];
+                    $fromId = $movement->movable?->from_account_id ?? ($meta['from_account'] ?? $movement->account_id);
+                    $toId = $movement->movable?->to_account_id ?? ($meta['to_account'] ?? $meta['to_account_id'] ?? null);
 
-            $movement->delete();
+                    if ($fromId) {
+                        $fromAcc = Account::lockForUpdate()->find($fromId);
+                        if ($fromAcc) {
+                            $fromAcc->increment('saldo_actual', $amount);
+                        }
+                    }
+                    if ($toId) {
+                        $toAcc = Account::lockForUpdate()->find($toId);
+                        if ($toAcc) {
+                            $toAcc->decrement('saldo_actual', $amount);
+                        }
+                    }
+                }
+
+                // 2. Eliminar o limpiar el modelo polimórfico de origen
+                if ($movement->movable) {
+                    $movable = $movement->movable;
+                    if ($movement->movable_type === \App\Models\Finance\PaymentDistribution::class || str_contains((string) $movement->movable_type, 'PaymentDistribution')) {
+                        $fr = $movable->financeRecord;
+                        $movable->delete();
+                        if ($fr) {
+                            $remaining = $fr->paymentDistributions()->sum('amount');
+                            if ($fr->paymentDistributions()->count() === 0) {
+                                $fr->delete();
+                            } else {
+                                $fr->update(['amount' => $remaining]);
+                            }
+                        }
+                    } elseif ($movement->movable_type === \App\Models\Finance\FinanceRecord::class || str_contains((string) $movement->movable_type, 'FinanceRecord')) {
+                        $movable->paymentDistributions()->delete();
+                        $movable->delete();
+                    } elseif ($movement->movable_type === \App\Models\Partner\AporteCapital::class || $movement->movable_type === 'App\Models\AporteCapital') {
+                        $movable->delete();
+                    } elseif ($movement->movable_type === \App\Models\Finance\InternalTransfer::class || str_contains((string) $movement->movable_type, 'InternalTransfer')) {
+                        $frOut = \App\Models\Finance\FinanceRecord::where('invoice_number', 'TRANSFER-OUT-' . $movable->id)->first();
+                        if ($frOut) {
+                            $frOut->paymentDistributions()->delete();
+                            $frOut->delete();
+                        }
+                        $frIn = \App\Models\Finance\FinanceRecord::where('invoice_number', 'TRANSFER-IN-' . $movable->id)->first();
+                        if ($frIn) {
+                            $frIn->paymentDistributions()->delete();
+                            $frIn->delete();
+                        }
+                        FinancialMovement::where('movable_type', $movement->movable_type)
+                            ->where('movable_id', $movable->id)
+                            ->where('id', '!=', $movement->id)
+                            ->delete();
+                        $movable->delete();
+                    } elseif (str_contains((string) $movement->movable_type, 'EmployeePayment')) {
+                        $frEmp = \App\Models\Finance\FinanceRecord::where('invoice_number', 'PAGO-EMP-' . $movable->id)->first();
+                        if ($frEmp) {
+                            $frEmp->paymentDistributions()->delete();
+                            $frEmp->delete();
+                        }
+                        $movable->delete();
+                    } elseif (str_contains((string) $movement->movable_type, 'EmployeeAdvance')) {
+                        $frAdv = \App\Models\Finance\FinanceRecord::where('invoice_number', 'ADELANTO-EMP-' . $movable->id)->first();
+                        if ($frAdv) {
+                            $frAdv->paymentDistributions()->delete();
+                            $frAdv->delete();
+                        }
+                        $movable->delete();
+                    }
+                }
+
+                $movement->delete();
+            });
 
             return response()->json([
                 'status' => 200,
-                'message' => 'Movimiento eliminado correctamente'
+                'message' => 'Movimiento eliminado y saldo revertido correctamente'
             ]);
         } catch (\Exception $e) {
             Log::error('Error eliminando movimiento: ' . $e->getMessage());

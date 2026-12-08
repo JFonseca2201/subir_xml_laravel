@@ -648,6 +648,10 @@ class SaleUpdateService
                 $financeRecord = $sale->financeRecord;
 
                 foreach ($financeRecord->paymentDistributions as $distribution) {
+                    // No revertir distribuciones que corresponden a anticipos previos de OT (ese dinero sigue en la OT)
+                    if (!empty($distribution->is_advance)) {
+                        continue;
+                    }
                     $account = Account::find($distribution->account_id);
                     if ($account) {
                         $account->updateBalance($distribution->amount, FinanceRecord::TYPE_EXPENSE);

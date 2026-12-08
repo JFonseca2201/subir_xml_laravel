@@ -396,6 +396,10 @@ class FinanceRecordController extends Controller
                 COUNT(CASE WHEN type = 1 THEN 1 END) as expense_count,
                 COUNT(*) as total_transactions
             ')
+            ->where(function ($q) {
+                $q->whereNull('invoice_number')
+                    ->orWhere('invoice_number', 'not like', 'TRANSFER-%');
+            })
             ->whereBetween('entry_date', [$startDate, $endDate])
             ->groupBy('entry_date')
             ->orderBy('entry_date', 'desc')
@@ -484,6 +488,10 @@ class FinanceRecordController extends Controller
                 COUNT(CASE WHEN type = 0 THEN 1 END) as income_count,
                 COUNT(CASE WHEN type = 1 THEN 1 END) as expense_count
             ')
+            ->where(function ($q) {
+                $q->whereNull('invoice_number')
+                    ->orWhere('invoice_number', 'not like', 'TRANSFER-%');
+            })
             ->whereDate('entry_date', '>=', $currentMonth)
             ->whereDate('entry_date', '<=', $endOfMonth)
             ->first();
