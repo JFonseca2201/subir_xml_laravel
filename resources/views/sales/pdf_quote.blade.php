@@ -238,11 +238,23 @@
             background: transparent;
             color: #0f172a;
             border-bottom: 2px solid #0f172a;
-            padding: 4px 0;
-            font-size: 9px;
+            padding: 5px 4px;
+            font-size: 8.5px;
             text-transform: uppercase;
             font-weight: 800;
-            letter-spacing: 0.4px;
+            letter-spacing: 0.3px;
+            vertical-align: top;
+            line-height: 1.2;
+        }
+
+        .line-items-container th .th-subtext {
+            display: block;
+            font-size: 6.5px;
+            font-weight: 600;
+            color: #64748b;
+            letter-spacing: 0.2px;
+            margin-top: 2px;
+            text-transform: uppercase;
         }
 
         .line-items-container th:last-child {
@@ -253,8 +265,19 @@
             padding: 3px 0;
         }
 
-        .line-items-container tbody tr:first-child td {
-            padding-top: 4px;
+        .quote-items-table tbody tr td {
+            padding: 6px 4px;
+            border-bottom: 1px solid #cbd5e1;
+            vertical-align: middle;
+        }
+
+        .quote-items-table tbody tr:first-child td {
+            padding-top: 6px;
+        }
+
+        .quote-items-table tbody tr:last-child td {
+            border-bottom: none;
+            padding-bottom: 6px;
         }
 
         .line-items-container.has-bottom-border tbody tr:last-child td {
@@ -267,23 +290,23 @@
         }
 
         .line-items-container th.heading-quantity {
-            width: 70px;
+            width: 48px;
             text-align: center;
         }
 
         .line-items-container th.heading-item {
-            width: 30px;
+            width: 24px;
             text-align: center;
         }
 
         .line-items-container th.heading-price {
             text-align: right;
-            width: 80px;
+            width: 68px;
         }
 
         .line-items-container th.heading-subtotal {
             text-align: right;
-            width: 100px;
+            width: 74px;
         }
 
         .payment-info {
@@ -762,19 +785,31 @@
                 @endif
             </table>
 
-            <table class="line-items-container">
+            <table class="line-items-container quote-items-table">
                 <thead>
                     <tr>
                         <th class="heading-item center">#</th>
                         <th class="heading-description">Descripción</th>
                         <th class="heading-quantity center">Cant.</th>
-                        <th class="heading-price right">P. Unit. (Sin IVA)</th>
-                        <th class="heading-price right">Subtotal (Sin IVA)</th>
+                        <th class="heading-price right">
+                            P. Unit.
+                            <span class="th-subtext">(Sin IVA)</span>
+                        </th>
+                        <th class="heading-price right">
+                            Subtotal
+                            <span class="th-subtext">(Sin IVA)</span>
+                        </th>
                         @if($quote->details->some(fn($d) => ($d->discount ?? 0) > 0))
                         <th class="heading-price right">Descuento</th>
                         @endif
-                        <th class="heading-price right">IVA (15%)</th>
-                        <th class="heading-subtotal right">Total (Con IVA)</th>
+                        <th class="heading-price right">
+                            IVA
+                            <span class="th-subtext">(15%)</span>
+                        </th>
+                        <th class="heading-subtotal right">
+                            Total
+                            <span class="th-subtext">(Con IVA)</span>
+                        </th>
                     </tr>
                 </thead>
                 <tbody>
