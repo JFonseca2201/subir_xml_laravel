@@ -71,50 +71,23 @@ class FinanzasController extends Controller
             ->orderBy('entry_date', 'desc')
             ->orderBy('created_at', 'desc');
 
+        // Filtrar por búsqueda universal si se especifica
+        $hasSearch = $request->filled('search') && trim((string) $request->search) !== '';
+        $queryBeforeType = clone $query;
+
+        if ($hasSearch) {
+            $this->applyUniversalMovementSearch($query, (string) $request->search);
+            $this->applyUniversalMovementSearch($queryBeforeType, (string) $request->search);
+        }
+
         // Filtrar por tipo si se especifica y no es 'all'
-        if ($request->filled('type') && $request->type !== 'all') {
+        $isFilteringByType = $request->filled('type') && $request->type !== 'all';
+        if ($isFilteringByType) {
             $query->where('type', $request->type);
         }
 
-        // Filtrar por búsqueda si se especifica
-        if ($request->filled('search') && trim($request->search) !== '') {
-            $search = trim($request->search);
-            $query->where(function ($q) use ($search) {
-                $q->where('description', 'like', "%{$search}%")
-                  ->orWhere('amount', 'like', "%{$search}%")
-                  ->orWhere('metadata->invoice', 'like', "%{$search}%")
-                  ->orWhere('metadata->work_order', 'like', "%{$search}%")
-                  ->orWhere('metadata->invoice_number', 'like', "%{$search}%")
-                  ->orWhere('metadata->work_order_number', 'like', "%{$search}%")
-                  ->orWhere('metadata->license_plate', 'like', "%{$search}%")
-                  ->orWhere('metadata->client_name', 'like', "%{$search}%")
-                  ->orWhereHasMorph('movable', [\App\Models\Sales\Sale::class], function ($sQ) use ($search) {
-                      $sQ->whereHas('client', function ($cQ) use ($search) {
-                          $cQ->where('name', 'like', "%{$search}%")
-                             ->orWhere('surname', 'like', "%{$search}%");
-                      })->orWhereHas('vehicle', function ($vQ) use ($search) {
-                          $cleanSearch = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$search));
-                          $vQ->where('license_plate', 'like', "%{$search}%");
-                          if (!empty($cleanSearch)) {
-                              $vQ->orWhere('license_plate', 'like', "%{$cleanSearch}%")
-                                 ->orWhereRaw("REPLACE(license_plate, '-', '') like ?", ["%{$cleanSearch}%"]);
-                          }
-                      });
-                  })
-                  ->orWhereHasMorph('movable', [\App\Models\Finance\PaymentDistribution::class], function ($mQuery) use ($search) {
-                      $mQuery->whereHas('financeRecord', function ($frQuery) use ($search) {
-                          $frQuery->where('work_order_number', 'like', "%{$search}%")
-                                  ->orWhere('invoice_number', 'like', "%{$search}%")
-                                  ->orWhere('description', 'like', "%{$search}%");
-                      });
-                  })
-                  ->orWhereHasMorph('movable', [\App\Models\Finance\FinanceRecord::class], function ($mQuery) use ($search) {
-                      $mQuery->where('work_order_number', 'like', "%{$search}%")
-                             ->orWhere('invoice_number', 'like', "%{$search}%")
-                             ->orWhere('description', 'like', "%{$search}%");
-                  });
-            });
-        }
+        // Guardar copia antes del filtro por mes para detectar coincidencias en otros meses
+        $queryBeforeMonth = clone $query;
 
         // Filtro por mes (ej. '2026-05', '2026-10')
         $month = $request->input('month');
@@ -140,6 +113,18 @@ class FinanzasController extends Controller
 
         // Paginación continua para Scroll Infinito en todos los filtros (con o sin mes seleccionado)
         $total = (clone $query)->count();
+        $matchesOtherMonths = 0;
+        $matchesOtherTypes = 0;
+
+        if ($hasSearch && $total === 0) {
+            if ($isFilteringByMonth) {
+                $matchesOtherMonths = (clone $queryBeforeMonth)->count();
+            }
+            if ($isFilteringByType) {
+                $matchesOtherTypes = (clone $queryBeforeType)->count();
+            }
+        }
+
         $lastPage = max(1, (int) ceil($total / $perPage));
 
         $movements = $query->skip(($currentPage - 1) * $perPage)
@@ -155,6 +140,8 @@ class FinanzasController extends Controller
             'last_page' => $lastPage,
             'has_more' => $hasMore,
             'is_paginated' => true,
+            'matches_other_months' => $matchesOtherMonths,
+            'matches_other_types' => $matchesOtherTypes,
         ];
 
         // Si solo se solicitan los movimientos (para paginación o filtros dinámicos)
@@ -264,28 +251,9 @@ class FinanzasController extends Controller
                       ->whereMonth('entry_date', substr($month, 5, 2));
             }
 
-            // Búsqueda (OT, Factura, Descripción)
-            if ($request->has('search') && !empty($request->search)) {
-                $search = $request->search;
-                $query->where(function ($q) use ($search) {
-                    $q->where('description', 'like', "%{$search}%")
-                      ->orWhere('metadata->invoice', 'like', "%{$search}%")
-                      ->orWhere('metadata->work_order', 'like', "%{$search}%")
-                      ->orWhere('metadata->invoice_number', 'like', "%{$search}%")
-                      ->orWhere('metadata->work_order_number', 'like', "%{$search}%")
-                      ->orWhereHasMorph('movable', [\App\Models\Finance\PaymentDistribution::class], function ($mQuery) use ($search) {
-                          $mQuery->whereHas('financeRecord', function ($frQuery) use ($search) {
-                              $frQuery->where('work_order_number', 'like', "%{$search}%")
-                                      ->orWhere('invoice_number', 'like', "%{$search}%")
-                                      ->orWhere('description', 'like', "%{$search}%");
-                          });
-                      })
-                      ->orWhereHasMorph('movable', [\App\Models\Finance\FinanceRecord::class], function ($mQuery) use ($search) {
-                          $mQuery->where('work_order_number', 'like', "%{$search}%")
-                                 ->orWhere('invoice_number', 'like', "%{$search}%")
-                                 ->orWhere('description', 'like', "%{$search}%");
-                      });
-                });
+            // Búsqueda universal (OT, Factura, Cliente, Cédula/RUC, Placa, Repuesto, Cuenta, Descripción)
+            if ($request->filled('search') && trim((string) $request->search) !== '') {
+                $this->applyUniversalMovementSearch($query, (string) $request->search);
             }
 
             // Filtro por fecha específica ("Solo por el día")
@@ -752,28 +720,9 @@ class FinanzasController extends Controller
                       ->whereMonth('entry_date', substr($month, 5, 2));
             }
 
-            // Búsqueda (OT, Factura, Descripción)
-            if ($request->has('search') && !empty($request->search)) {
-                $search = $request->search;
-                $query->where(function ($q) use ($search) {
-                    $q->where('description', 'like', "%{$search}%")
-                      ->orWhere('metadata->invoice', 'like', "%{$search}%")
-                      ->orWhere('metadata->work_order', 'like', "%{$search}%")
-                      ->orWhere('metadata->invoice_number', 'like', "%{$search}%")
-                      ->orWhere('metadata->work_order_number', 'like', "%{$search}%")
-                      ->orWhereHasMorph('movable', [\App\Models\Finance\PaymentDistribution::class], function ($mQuery) use ($search) {
-                          $mQuery->whereHas('financeRecord', function ($frQuery) use ($search) {
-                              $frQuery->where('work_order_number', 'like', "%{$search}%")
-                                      ->orWhere('invoice_number', 'like', "%{$search}%")
-                                      ->orWhere('description', 'like', "%{$search}%");
-                          });
-                      })
-                      ->orWhereHasMorph('movable', [\App\Models\Finance\FinanceRecord::class], function ($mQuery) use ($search) {
-                          $mQuery->where('work_order_number', 'like', "%{$search}%")
-                                 ->orWhere('invoice_number', 'like', "%{$search}%")
-                                 ->orWhere('description', 'like', "%{$search}%");
-                      });
-                });
+            // Búsqueda universal (OT, Factura, Cliente, Cédula/RUC, Placa, Repuesto, Cuenta, Descripción)
+            if ($request->filled('search') && trim((string) $request->search) !== '') {
+                $this->applyUniversalMovementSearch($query, (string) $request->search);
             }
 
             // Filtro por fecha específica ("Solo por el día")
@@ -1236,5 +1185,351 @@ class FinanzasController extends Controller
                 'message' => 'Error al eliminar el movimiento: ' . $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Búsqueda universal de movimientos financieros por número de factura/nota de venta,
+     * número de orden de trabajo (OT), clave SRI, cédula/RUC, nombre de cliente/proveedor/socio/técnico,
+     * placa o datos del vehículo, repuestos/servicios, cuenta bancaria, monto o descripción.
+     */
+    protected function applyUniversalMovementSearch($query, string $rawSearch): void
+    {
+        $trimmed = trim($rawSearch);
+        if ($trimmed === '') {
+            return;
+        }
+
+        // Si el usuario escribe un prefijo como "OT #000001682", "OT-000001682", "Factura #000001698", normalizarlo a un término limpio
+        $normalizedDoc = preg_replace('/^(?:OT|ORDEN(?:\s+DE\s+TRABAJO)?|FACTURA|FAC|NOTA\s+DE\s+VENTA|NV|COTIZACION|COTIZACIÓN|COT|TRANS)[\s#\-:]+/iu', '', $trimmed);
+        $normalizedDoc = ltrim(trim((string) $normalizedDoc), '#');
+
+        // Si tras quitar el prefijo queda un código sin espacios (ej. "000001682" o "001-001-000001698"), buscar como un único término
+        if ($normalizedDoc !== '' && !preg_match('/\s/u', $normalizedDoc)) {
+            $this->applySingleTermMovementSearch($query, $normalizedDoc, $trimmed);
+            return;
+        }
+
+        // Búsqueda multi-palabra (ej. "Juan Perez", "Amortiguador Mazda", "Marco Chinche"): cada palabra debe coincidir en algún campo del movimiento
+        $tokens = array_values(array_filter(preg_split('/\s+/u', $trimmed) ?: [], function ($t) {
+            return mb_strlen(trim($t), 'UTF-8') >= 1;
+        }));
+
+        // Limitar a 4 palabras para mantener excelente rendimiento en SQL
+        $tokens = array_slice($tokens, 0, 4);
+
+        foreach ($tokens as $token) {
+            $this->applySingleTermMovementSearch($query, $token, $trimmed);
+        }
+    }
+
+    protected function applySingleTermMovementSearch($query, string $term, string $fullRaw): void
+    {
+        $term = trim($term);
+        if ($term === '') {
+            return;
+        }
+
+        // Variantes inteligentes para códigos de documento, placas y montos
+        $docVariants = [$term];
+
+        $strippedPrefix = ltrim((string) preg_replace('/^(?:OT|FAC|NV|COT|TRANS)[\s#\-:]*/iu', '', $term), '#');
+        if ($strippedPrefix !== '' && $strippedPrefix !== $term) {
+            $docVariants[] = $strippedPrefix;
+        }
+
+        // Formato SRI completo "001-001-000001698" -> extraer secuencial "000001698"
+        if (preg_match('/^\d{3}-\d{3}-(\d+)$/', $strippedPrefix, $m)) {
+            $docVariants[] = $m[1];
+        }
+
+        $docVariants = array_values(array_unique(array_filter($docVariants)));
+
+        $cleanPlate = strtoupper((string) preg_replace('/[^A-Za-z0-9]/', '', $term));
+        $cleanAmount = str_replace(['$', ' '], '', str_replace(',', '.', $term));
+        $isNumericLike = is_numeric($cleanAmount);
+
+        $query->where(function ($q) use ($term, $docVariants, $cleanPlate, $cleanAmount, $isNumericLike) {
+            // 1. Campos directos del movimiento y metadata JSON
+            foreach ($docVariants as $variant) {
+                $q->orWhere('description', 'like', "%{$variant}%")
+                  ->orWhereRaw('CAST(metadata AS CHAR) LIKE ?', ["%{$variant}%"]);
+            }
+
+            if ($isNumericLike) {
+                $q->orWhere('amount', 'like', "%{$cleanAmount}%");
+            }
+
+            // 2. Cuenta bancaria / caja asociada
+            $q->orWhereHas('account', function ($accQ) use ($term) {
+                $accQ->where('name', 'like', "%{$term}%")
+                     ->orWhere('bank_name', 'like', "%{$term}%")
+                     ->orWhere('code', 'like', "%{$term}%");
+            });
+
+            // 3. Ventas / Facturas / Notas de Venta
+            $q->orWhereHasMorph('movable', [\App\Models\Sales\Sale::class], function ($sQ) use ($term, $docVariants, $cleanPlate) {
+                $sQ->where(function ($inner) use ($term, $docVariants, $cleanPlate) {
+                    foreach ($docVariants as $variant) {
+                        $inner->orWhere('document_number', 'like', "%{$variant}%")
+                              ->orWhere('work_order_number', 'like', "%{$variant}%")
+                              ->orWhere('sri_access_key', 'like', "%{$variant}%");
+                    }
+
+                    $inner->orWhere('observations', 'like', "%{$term}%")
+                          ->orWhere('payment_method', 'like', "%{$term}%")
+                          ->orWhereHas('client', function ($cQ) use ($term) {
+                              $cQ->where('name', 'like', "%{$term}%")
+                                 ->orWhere('surname', 'like', "%{$term}%")
+                                 ->orWhere('full_name', 'like', "%{$term}%")
+                                 ->orWhereRaw("CONCAT_WS(' ', name, surname) LIKE ?", ["%{$term}%"])
+                                 ->orWhere('n_document', 'like', "%{$term}%")
+                                 ->orWhere('phone', 'like', "%{$term}%")
+                                 ->orWhere('email', 'like', "%{$term}%");
+                          })
+                          ->orWhereHas('vehicle', function ($vQ) use ($term, $cleanPlate) {
+                              $vQ->where('license_plate', 'like', "%{$term}%")
+                                 ->orWhere('brand', 'like', "%{$term}%")
+                                 ->orWhere('model', 'like', "%{$term}%")
+                                 ->orWhere('year', 'like', "%{$term}%")
+                                 ->orWhere('color', 'like', "%{$term}%")
+                                 ->orWhere('description', 'like', "%{$term}%");
+                              if ($cleanPlate !== '') {
+                                  $vQ->orWhereRaw("REPLACE(REPLACE(license_plate, '-', ''), ' ', '') LIKE ?", ["%{$cleanPlate}%"]);
+                              }
+                          })
+                          ->orWhereHas('workOrder', function ($woQ) use ($term, $docVariants) {
+                              $woQ->where(function ($wSub) use ($term, $docVariants) {
+                                  foreach ($docVariants as $variant) {
+                                      $wSub->orWhere('number', 'like', "%{$variant}%");
+                                  }
+                                  $wSub->orWhere('observations', 'like', "%{$term}%")
+                                       ->orWhere('diagnostic', 'like', "%{$term}%")
+                                       ->orWhereHas('technicians', function ($tQ) use ($term) {
+                                           $tQ->where('first_name', 'like', "%{$term}%")
+                                              ->orWhere('last_name', 'like', "%{$term}%")
+                                              ->orWhereRaw("CONCAT_WS(' ', first_name, last_name) LIKE ?", ["%{$term}%"])
+                                              ->orWhere('identification', 'like', "%{$term}%");
+                                       })
+                                       ->orWhereHas('items', function ($wiQ) use ($term) {
+                                           $wiQ->where('description', 'like', "%{$term}%")
+                                               ->orWhereHas('product', function ($pQ) use ($term) {
+                                                   $pQ->where('description', 'like', "%{$term}%")
+                                                      ->orWhere('sku', 'like', "%{$term}%")
+                                                      ->orWhere('code_aux', 'like', "%{$term}%")
+                                                      ->orWhere('brand', 'like', "%{$term}%");
+                                               });
+                                       });
+                              });
+                          })
+                          ->orWhereHas('details', function ($dQ) use ($term) {
+                              $dQ->where('description', 'like', "%{$term}%")
+                                 ->orWhereHas('product', function ($pQ) use ($term) {
+                                     $pQ->where('description', 'like', "%{$term}%")
+                                        ->orWhere('sku', 'like', "%{$term}%")
+                                        ->orWhere('code_aux', 'like', "%{$term}%")
+                                        ->orWhere('brand', 'like', "%{$term}%")
+                                        ->orWhere('uses', 'like', "%{$term}%");
+                                 });
+                          });
+                });
+            });
+
+            // 4. Órdenes de Trabajo (Anticipos / Abonos OT)
+            $q->orWhereHasMorph('movable', [\App\Models\WorkOrder\WorkOrder::class], function ($woQ) use ($term, $docVariants, $cleanPlate) {
+                $woQ->where(function ($inner) use ($term, $docVariants, $cleanPlate) {
+                    foreach ($docVariants as $variant) {
+                        $inner->orWhere('number', 'like', "%{$variant}%");
+                    }
+
+                    $inner->orWhere('observations', 'like', "%{$term}%")
+                          ->orWhere('diagnostic', 'like', "%{$term}%")
+                          ->orWhereHas('sale', function ($sQ) use ($docVariants) {
+                              $sQ->where(function ($sSub) use ($docVariants) {
+                                  foreach ($docVariants as $variant) {
+                                      $sSub->orWhere('document_number', 'like', "%{$variant}%")
+                                           ->orWhere('sri_access_key', 'like', "%{$variant}%");
+                                  }
+                              });
+                          })
+                          ->orWhereHas('client', function ($cQ) use ($term) {
+                              $cQ->where('name', 'like', "%{$term}%")
+                                 ->orWhere('surname', 'like', "%{$term}%")
+                                 ->orWhere('full_name', 'like', "%{$term}%")
+                                 ->orWhereRaw("CONCAT_WS(' ', name, surname) LIKE ?", ["%{$term}%"])
+                                 ->orWhere('n_document', 'like', "%{$term}%")
+                                 ->orWhere('phone', 'like', "%{$term}%");
+                          })
+                          ->orWhereHas('vehicle', function ($vQ) use ($term, $cleanPlate) {
+                              $vQ->where('license_plate', 'like', "%{$term}%")
+                                 ->orWhere('brand', 'like', "%{$term}%")
+                                 ->orWhere('model', 'like', "%{$term}%");
+                              if ($cleanPlate !== '') {
+                                  $vQ->orWhereRaw("REPLACE(REPLACE(license_plate, '-', ''), ' ', '') LIKE ?", ["%{$cleanPlate}%"]);
+                              }
+                          })
+                          ->orWhereHas('items', function ($wiQ) use ($term) {
+                              $wiQ->where('description', 'like', "%{$term}%")
+                                  ->orWhereHas('product', function ($pQ) use ($term) {
+                                      $pQ->where('description', 'like', "%{$term}%")
+                                         ->orWhere('sku', 'like', "%{$term}%")
+                                         ->orWhere('code_aux', 'like', "%{$term}%")
+                                         ->orWhere('brand', 'like', "%{$term}%");
+                                  });
+                          })
+                          ->orWhereHas('technicians', function ($tQ) use ($term) {
+                              $tQ->where('first_name', 'like', "%{$term}%")
+                                 ->orWhere('last_name', 'like', "%{$term}%")
+                                 ->orWhereRaw("CONCAT_WS(' ', first_name, last_name) LIKE ?", ["%{$term}%"])
+                                 ->orWhere('identification', 'like', "%{$term}%");
+                          });
+                });
+            });
+
+            // 5. Distribuciones de Pago (Compras a Proveedores, Gastos, Ingresos manuales)
+            $q->orWhereHasMorph('movable', [\App\Models\Finance\PaymentDistribution::class], function ($pdQ) use ($term, $docVariants, $cleanPlate) {
+                $pdQ->whereHas('financeRecord', function ($frQ) use ($term, $docVariants, $cleanPlate) {
+                    $this->applyFinanceRecordSearch($frQ, $term, $docVariants, $cleanPlate);
+                });
+            });
+
+            // 6. Registros Financieros directos
+            $q->orWhereHasMorph('movable', [\App\Models\Finance\FinanceRecord::class], function ($frQ) use ($term, $docVariants, $cleanPlate) {
+                $this->applyFinanceRecordSearch($frQ, $term, $docVariants, $cleanPlate);
+            });
+
+            // 7. Devoluciones / Notas de Crédito
+            $q->orWhereHasMorph('movable', [\App\Models\Sales\ProductReturn::class], function ($prQ) use ($term, $docVariants, $cleanPlate) {
+                $prQ->where(function ($inner) use ($term, $docVariants, $cleanPlate) {
+                    foreach ($docVariants as $variant) {
+                        $inner->orWhere('return_number', 'like', "%{$variant}%");
+                    }
+                    $inner->orWhere('reason', 'like', "%{$term}%")
+                          ->orWhereHas('sale', function ($sQ) use ($term, $docVariants, $cleanPlate) {
+                              $sQ->where(function ($sSub) use ($term, $docVariants, $cleanPlate) {
+                                  foreach ($docVariants as $variant) {
+                                      $sSub->orWhere('document_number', 'like', "%{$variant}%")
+                                           ->orWhere('work_order_number', 'like', "%{$variant}%");
+                                  }
+                                  $sSub->orWhereHas('client', function ($cQ) use ($term) {
+                                      $cQ->where('name', 'like', "%{$term}%")
+                                         ->orWhere('surname', 'like', "%{$term}%")
+                                         ->orWhere('full_name', 'like', "%{$term}%")
+                                         ->orWhere('n_document', 'like', "%{$term}%");
+                                  })->orWhereHas('vehicle', function ($vQ) use ($term, $cleanPlate) {
+                                      $vQ->where('license_plate', 'like', "%{$term}%");
+                                      if ($cleanPlate !== '') {
+                                          $vQ->orWhereRaw("REPLACE(REPLACE(license_plate, '-', ''), ' ', '') LIKE ?", ["%{$cleanPlate}%"]);
+                                      }
+                                  });
+                              });
+                          });
+                });
+            });
+
+            // 8. Aportes de Socios
+            $q->orWhereHasMorph('movable', [\App\Models\Partner\AporteCapital::class], function ($apQ) use ($term) {
+                $apQ->where('descripcion', 'like', "%{$term}%")
+                    ->orWhereHas('partner', function ($pQ) use ($term) {
+                        $pQ->where('name', 'like', "%{$term}%")
+                           ->orWhere('identification', 'like', "%{$term}%")
+                           ->orWhere('phone', 'like', "%{$term}%");
+                    });
+            });
+
+            // 9. Transferencias Internas
+            $q->orWhereHasMorph('movable', [\App\Models\Finance\InternalTransfer::class], function ($trQ) use ($term, $docVariants) {
+                $trQ->where(function ($inner) use ($term, $docVariants) {
+                    foreach ($docVariants as $variant) {
+                        $inner->orWhere('reference_number', 'like', "%{$variant}%");
+                    }
+                    $inner->orWhere('description', 'like', "%{$term}%")
+                          ->orWhereHas('sourceAccount', fn ($a) => $a->where('name', 'like', "%{$term}%"))
+                          ->orWhereHas('destinationAccount', fn ($a) => $a->where('name', 'like', "%{$term}%"));
+                });
+            });
+
+            // 10. Pagos y Adelantos a Empleados
+            $q->orWhereHasMorph('movable', [\App\Models\Employee\EmployeePayment::class], function ($epQ) use ($term) {
+                $epQ->where('description', 'like', "%{$term}%")
+                    ->orWhere('reference', 'like', "%{$term}%")
+                    ->orWhereHas('employee', function ($eQ) use ($term) {
+                        $eQ->where('first_name', 'like', "%{$term}%")
+                           ->orWhere('last_name', 'like', "%{$term}%")
+                           ->orWhereRaw("CONCAT_WS(' ', first_name, last_name) LIKE ?", ["%{$term}%"])
+                           ->orWhere('identification', 'like', "%{$term}%");
+                    });
+            });
+
+            $q->orWhereHasMorph('movable', [\App\Models\Employee\EmployeeAdvance::class], function ($eaQ) use ($term) {
+                $eaQ->where('description', 'like', "%{$term}%")
+                    ->orWhere('reason', 'like', "%{$term}%")
+                    ->orWhereHas('employee', function ($eQ) use ($term) {
+                        $eQ->where('first_name', 'like', "%{$term}%")
+                           ->orWhere('last_name', 'like', "%{$term}%")
+                           ->orWhereRaw("CONCAT_WS(' ', first_name, last_name) LIKE ?", ["%{$term}%"])
+                           ->orWhere('identification', 'like', "%{$term}%");
+                    });
+            });
+        });
+    }
+
+    /**
+     * Sub-filtro para FinanceRecord incluyendo facturas de compra (proveedores, RUC, ítems/repuestos)
+     * y órdenes de trabajo vinculadas por número.
+     */
+    protected function applyFinanceRecordSearch($frQ, string $term, array $docVariants, string $cleanPlate): void
+    {
+        $frQ->where(function ($inner) use ($term, $docVariants, $cleanPlate) {
+            foreach ($docVariants as $variant) {
+                $inner->orWhere('work_order_number', 'like', "%{$variant}%")
+                      ->orWhere('invoice_number', 'like', "%{$variant}%");
+            }
+            $inner->orWhere('description', 'like', "%{$term}%");
+
+            // Buscar en Facturas de Compra (proveedor, RUC, clave de acceso, repuestos/ítems)
+            $inner->orWhereExists(function ($invSub) use ($term, $docVariants) {
+                $invSub->select(\Illuminate\Support\Facades\DB::raw(1))
+                    ->from('invoices')
+                    ->leftJoin('suppliers', 'suppliers.id', '=', 'invoices.supplier_id')
+                    ->leftJoin('invoice_items', 'invoice_items.invoice_id', '=', 'invoices.id')
+                    ->whereColumn('invoices.invoice_number', 'finance_records.invoice_number')
+                    ->where(function ($iq) use ($term, $docVariants) {
+                        foreach ($docVariants as $variant) {
+                            $iq->orWhere('invoices.invoice_number', 'like', "%{$variant}%")
+                               ->orWhere('invoices.access_key', 'like', "%{$variant}%");
+                        }
+                        $iq->orWhere('suppliers.name', 'like', "%{$term}%")
+                           ->orWhere('suppliers.ruc', 'like', "%{$term}%")
+                           ->orWhere('suppliers.tax_id', 'like', "%{$term}%")
+                           ->orWhere('invoice_items.description', 'like', "%{$term}%")
+                           ->orWhere('invoice_items.code', 'like', "%{$term}%")
+                           ->orWhere('invoice_items.brand', 'like', "%{$term}%");
+                    });
+            });
+
+            // Buscar en Órdenes de Trabajo vinculadas por work_order_number (cliente, cédula, placa, vehículo)
+            $inner->orWhereExists(function ($woSub) use ($term, $docVariants, $cleanPlate) {
+                $woSub->select(\Illuminate\Support\Facades\DB::raw(1))
+                    ->from('work_orders')
+                    ->leftJoin('clients', 'clients.id', '=', 'work_orders.client_id')
+                    ->leftJoin('vehicles', 'vehicles.id', '=', 'work_orders.vehicle_id')
+                    ->whereColumn('work_orders.number', 'finance_records.work_order_number')
+                    ->where(function ($wq) use ($term, $docVariants, $cleanPlate) {
+                        foreach ($docVariants as $variant) {
+                            $wq->orWhere('work_orders.number', 'like', "%{$variant}%");
+                        }
+                        $wq->orWhere('clients.name', 'like', "%{$term}%")
+                           ->orWhere('clients.surname', 'like', "%{$term}%")
+                           ->orWhere('clients.full_name', 'like', "%{$term}%")
+                           ->orWhere('clients.n_document', 'like', "%{$term}%")
+                           ->orWhere('vehicles.license_plate', 'like', "%{$term}%")
+                           ->orWhere('vehicles.brand', 'like', "%{$term}%")
+                           ->orWhere('vehicles.model', 'like', "%{$term}%");
+                        if ($cleanPlate !== '') {
+                            $wq->orWhereRaw("REPLACE(REPLACE(vehicles.license_plate, '-', ''), ' ', '') LIKE ?", ["%{$cleanPlate}%"]);
+                        }
+                    });
+            });
+        });
     }
 }
