@@ -236,16 +236,13 @@
                     <td>{{ $m->description ?? ($m->movable?->descripcion ?? 'Ingreso General') }}</td>
                     <td>
                         @if(!empty($m->is_mixed_payment) && !empty($m->payment_breakdown) && count($m->payment_breakdown) > 1)
-                            <div style="font-weight: 700; color: #4338ca; margin-bottom: 2px;">
-                                Pago Mixto ({{ $m->accounts_count ?? count($m->payment_breakdown) }} cuentas)
-                            </div>
-                            <div style="font-size: 8.5px; color: #475569; line-height: 1.35;">
-                                @foreach($m->payment_breakdown as $idx => $leg)
-                                    <span>{{ $leg['account_name'] }}: <strong>${{ number_format($leg['amount'], 2) }}</strong></span>@if($idx < count($m->payment_breakdown) - 1) | @endif
+                            <div style="font-size: 9px; color: #334155; line-height: 1.45;">
+                                @foreach($m->payment_breakdown as $leg)
+                                    <div>{{ $leg['account_name'] }}: <strong>${{ number_format($leg['amount'], 2) }}</strong></div>
                                 @endforeach
                             </div>
                         @else
-                            {{ $m->account ? $m->account->name : 'N/A' }}
+                            {{ $m->account ? ($m->account->bank_name ?: $m->account->name) : 'N/A' }}
                         @endif
                     </td>
                     <td class="text-right font-bold" style="color: #15803d;">+${{ number_format($m->amount, 2) }}</td>

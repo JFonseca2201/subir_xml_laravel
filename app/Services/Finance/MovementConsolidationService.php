@@ -216,9 +216,14 @@ class MovementConsolidationService
         $meta = is_array($leg->metadata) ? $leg->metadata : [];
         $account = $leg->account ?? ($leg->account_id ? $accounts->get($leg->account_id) : null);
 
-        $accountName = $account?->name
-            ?? ($meta['account_name'] ?? null)
-            ?? 'Cuenta Principal';
+        $rawAccountName = trim((string) ($account?->bank_name ?? ''));
+        if ($rawAccountName === '') {
+            $rawAccountName = trim((string) ($account?->name ?? $meta['account_name'] ?? ''));
+        }
+        $accountName = trim((string) preg_replace('/\((?:EFECTIVO|TRANSFERENCIA)\)/i', '', $rawAccountName));
+        if ($accountName === '') {
+            $accountName = 'Cuenta Principal';
+        }
 
         $accountType = $account?->type ?? 'cash';
 
