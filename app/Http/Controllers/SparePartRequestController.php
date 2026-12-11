@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\SparePartRequest;
+use App\Services\VehicleEquivalenceSearchService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 
@@ -112,7 +113,31 @@ class SparePartRequestController extends Controller
         $per_page = $request->get('per_page', 10);
         $requests = $query->orderBy('id', 'desc')->paginate($per_page);
 
-        return response()->json($requests);
+        $responsePayload = $requests->toArray();
+        $responsePayload['compatible_equivalences'] = [];
+        $responsePayload['compatible_spare_parts'] = [];
+        $responsePayload['detected_sibling_models'] = [];
+
+        // Búsqueda inteligente bidireccional en el diccionario de equivalencias
+        if ($request->filled('search')) {
+            $searchText = trim((string) $request->get('search'));
+            if (mb_strlen($searchText, 'UTF-8') >= 2) {
+                $directIds = collect($requests->items())->pluck('id')->all();
+                $equivalenceSearch = app(VehicleEquivalenceSearchService::class);
+                $smartResults = $equivalenceSearch->searchWithCompatibleSpareParts(
+                    $searchText,
+                    $directIds,
+                    $request->get('category'),
+                    $request->get('traction')
+                );
+
+                $responsePayload['compatible_equivalences'] = $smartResults['equivalences'];
+                $responsePayload['compatible_spare_parts'] = $smartResults['compatible_spare_parts'];
+                $responsePayload['detected_sibling_models'] = $smartResults['detected_sibling_models'];
+            }
+        }
+
+        return response()->json($responsePayload);
     }
 
     /**

@@ -45,6 +45,7 @@ use App\Http\Controllers\Purchases\SupplierReconciliationController;
 use App\Http\Controllers\Workshop\WorkshopConsumptionController;
 use App\Http\Controllers\Sales\CreditNoteController;
 use App\Http\Controllers\SparePartRequestController;
+use App\Http\Controllers\VehicleEquivalenceController;
 use App\Http\Controllers\Supplier\PedidoDistribuidorController;
 use App\Http\Controllers\Supplier\DistributorCatalogController;
 use App\Http\Controllers\Supplier\DistributorCatalogPdfController;
@@ -335,6 +336,12 @@ Route::group(
         // ============= RUTAS DE GESTIÓN Y BÚSQUEDA DE REPUESTOS POR VEHÍCULO =============
         Route::get('spare-part-requests/categories', [SparePartRequestController::class, 'categories']);
         Route::apiResource('spare-part-requests', SparePartRequestController::class);
+
+        // ============= RUTAS DE DICCIONARIO DE EQUIVALENCIAS Y ADAPTACIONES =============
+        Route::get('vehicle-equivalences/suggestions', [VehicleEquivalenceController::class, 'suggestions']);
+        Route::get('vehicle-equivalences/template', [VehicleEquivalenceController::class, 'template']);
+        Route::post('vehicle-equivalences/import', [VehicleEquivalenceController::class, 'import']);
+        Route::apiResource('vehicle-equivalences', VehicleEquivalenceController::class);
 
 
         Route::get('parallel-transactions/pdf', [ParallelTransactionController::class, 'generatePDF']);
