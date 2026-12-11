@@ -116,27 +116,26 @@ class MaintenanceReminderController extends Controller
     }
 
     /**
-     * Resumen estructurado para el Drawer Lateral (Pestañas: Hoy, Próximos 7 días, Vencidos) y Badge del Navbar.
+     * Resumen estructurado para el Drawer Lateral (Pestañas: Hoy, Próximos 7 días, Vencidos, Enviados) y Badge del Navbar.
      */
     public function getDrawerSummary(Request $request): JsonResponse
     {
         try {
-            $today = Carbon::today()->toDateString();
-            $next7Days = Carbon::today()->addDays(7)->toDateString();
+            $today = Carbon::today('America/Guayaquil')->toDateString();
+            $next7Days = Carbon::today('America/Guayaquil')->addDays(7)->toDateString();
 
-            // 1. Mantenimientos de HOY (programados para la fecha actual)
+            // 1. Mantenimientos de HOY (solo PENDIENTES — los ya notificados pasan a la bandeja de Enviados)
             $todayEvents = MaintenanceReminder::with(['client', 'vehicle'])
                 ->whereDate('scheduled_date', $today)
-                ->whereIn('status', ['pending', 'notified', 'scheduled'])
-                ->orderByRaw("CASE WHEN status = 'pending' THEN 0 ELSE 1 END")
+                ->whereIn('status', ['pending', 'scheduled'])
                 ->orderBy('scheduled_date', 'asc')
                 ->get();
 
-            // 2. Mantenimientos PRÓXIMOS (en los siguientes 7 días, sin incluir hoy)
+            // 2. Mantenimientos PRÓXIMOS (en los siguientes 7 días, solo pendientes)
             $upcomingEvents = MaintenanceReminder::with(['client', 'vehicle'])
                 ->whereDate('scheduled_date', '>', $today)
                 ->whereDate('scheduled_date', '<=', $next7Days)
-                ->whereIn('status', ['pending', 'notified', 'scheduled'])
+                ->whereIn('status', ['pending', 'scheduled'])
                 ->orderBy('scheduled_date', 'asc')
                 ->get();
 
@@ -147,21 +146,35 @@ class MaintenanceReminderController extends Controller
                 ->orderBy('scheduled_date', 'asc')
                 ->get();
 
-            $pendingTodayCount = $todayEvents->where('status', 'pending')->count();
+            // 4. Bandeja de ENVIADOS (recordatorios ya notificados por Email y/o WhatsApp)
+            $sentEvents = MaintenanceReminder::with(['client', 'vehicle'])
+                ->where('status', 'notified')
+                ->orderByDesc('notified_at')
+                ->orderByDesc('updated_at')
+                ->take(50)
+                ->get();
+
+            $pendingTodayCount = $todayEvents->count();
             $badgeTotal = $pendingTodayCount + $overdueEvents->count();
+            $sentEmailCount = $sentEvents->filter(fn($r) => in_array($r->notification_channel, ['email', 'both'], true))->count();
+            $sentWhatsAppCount = $sentEvents->filter(fn($r) => in_array($r->notification_channel, ['whatsapp', 'both'], true))->count();
 
             return response()->json([
                 'success' => true,
                 'data'    => [
-                    'today'    => $todayEvents->map(fn($r) => $this->formatReminder($r)),
-                    'upcoming' => $upcomingEvents->map(fn($r) => $this->formatReminder($r)),
-                    'overdue'  => $overdueEvents->map(fn($r) => $this->formatReminder($r)),
+                    'today'    => $todayEvents->map(fn($r) => $this->formatReminder($r))->values(),
+                    'upcoming' => $upcomingEvents->map(fn($r) => $this->formatReminder($r))->values(),
+                    'overdue'  => $overdueEvents->map(fn($r) => $this->formatReminder($r))->values(),
+                    'sent'     => $sentEvents->map(fn($r) => $this->formatReminder($r))->values(),
                 ],
                 'counts'  => [
-                    'today'         => $todayEvents->count(),
+                    'today'         => $pendingTodayCount,
                     'pending_today' => $pendingTodayCount,
                     'upcoming'      => $upcomingEvents->count(),
                     'overdue'       => $overdueEvents->count(),
+                    'sent'          => $sentEvents->count(),
+                    'sent_email'    => $sentEmailCount,
+                    'sent_whatsapp' => $sentWhatsAppCount,
                     'badge_total'   => $badgeTotal,
                 ],
             ]);
@@ -265,8 +278,10 @@ class MaintenanceReminderController extends Controller
             'last_service_mileage'  => $reminder->last_service_mileage,
             'avg_daily_km'          => (float) $reminder->avg_daily_km,
             'status'                => $reminder->status,
-            'notified_at'           => $reminder->notified_at ? Carbon::parse($reminder->notified_at)->format('Y-m-d H:i') : null,
+            'notified_at'           => $reminder->notified_at ? Carbon::parse($reminder->notified_at)->setTimezone('America/Guayaquil')->format('Y-m-d H:i') : null,
             'notification_channel'  => $reminder->notification_channel,
+            'notified_by_email'     => in_array($reminder->notification_channel, ['email', 'both'], true),
+            'notified_by_whatsapp'  => in_array($reminder->notification_channel, ['whatsapp', 'both'], true),
             'has_email'             => !empty($client?->email),
             'has_phone'             => !empty($rawClientPhone),
             'has_cellphone'         => $hasCellPhone,
@@ -403,10 +418,21 @@ class MaintenanceReminderController extends Controller
                 Mail::to($recipientEmail)->send(new MaintenanceReminderMail($reminder, $customSubject, $customMessage));
             }
 
+            // Preservar ambos canales si ya había sido notificado por el otro canal
+            $previousChannel = $reminder->status === 'notified' ? $reminder->notification_channel : null;
+            $finalChannel = $channel;
+            if (
+                ($previousChannel === 'whatsapp' && $channel === 'email') ||
+                ($previousChannel === 'email' && $channel === 'whatsapp') ||
+                $previousChannel === 'both'
+            ) {
+                $finalChannel = 'both';
+            }
+
             $reminder->update([
                 'status'               => 'notified',
-                'notified_at'          => now(),
-                'notification_channel' => $channel,
+                'notified_at'          => Carbon::now('America/Guayaquil'),
+                'notification_channel' => $finalChannel,
             ]);
 
             return response()->json([
@@ -439,10 +465,21 @@ class MaintenanceReminderController extends Controller
             $reminder = MaintenanceReminder::with(['client', 'vehicle'])->findOrFail($id);
             $channel = $request->input('channel', 'whatsapp'); // 'whatsapp', 'email', 'phone', 'manual'
 
+            // Preservar ambos canales si ya había sido notificado por el otro canal
+            $previousChannel = $reminder->status === 'notified' ? $reminder->notification_channel : null;
+            $finalChannel = $channel;
+            if (
+                ($previousChannel === 'whatsapp' && $channel === 'email') ||
+                ($previousChannel === 'email' && $channel === 'whatsapp') ||
+                $previousChannel === 'both'
+            ) {
+                $finalChannel = 'both';
+            }
+
             $reminder->update([
                 'status'               => 'notified',
-                'notified_at'          => Carbon::now(),
-                'notification_channel' => $channel,
+                'notified_at'          => Carbon::now('America/Guayaquil'),
+                'notification_channel' => $finalChannel,
             ]);
 
             return response()->json([
