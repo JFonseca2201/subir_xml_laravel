@@ -40,15 +40,15 @@ class SaleFinanceService
      */
     public function processFinancialRecord(Sale $sale, array $requestData = [], int $userId = 1): void
     {
-
+        DB::transaction(function () use ($sale, $requestData, $userId) {
         // 1. Buscar si ya existe un registro financiero para esta venta
         $financeRecord = FinanceRecord::where('invoice_number', $sale->document_number)->first();
 
-        // 2. Si ya existe, revertir los saldos de las distribuciones anteriores
+        // 2. Si ya existe, revertir los saldos de las distribuciones anteriores de forma atómica
         if ($financeRecord) {
             foreach ($financeRecord->paymentDistributions as $distribution) {
                 if (!$distribution->is_advance) {
-                    $account = Account::find($distribution->account_id);
+                    $account = Account::lockForUpdate()->find($distribution->account_id);
                     if ($account) {
                         $account->updateBalance($distribution->amount, FinanceRecord::TYPE_EXPENSE); // Restar
                     }
@@ -178,6 +178,13 @@ class SaleFinanceService
 
         // 4. Procesar pagos distribuidos de forma dividida (Anticipo vs Saldo)
         if (!empty($incomingDists)) {
+            $nonAdvanceLegsCount = collect($incomingDists)->filter(function ($d) use ($advanceIds) {
+                $isAdv = !empty($d['is_advance'])
+                    || (isset($d['work_order_advance_id']) && in_array($d['work_order_advance_id'], $advanceIds));
+
+                return !$isAdv && (float) ($d['amount'] ?? 0) > 0;
+            })->count();
+
             foreach ($incomingDists as $distribution) {
                 $isAdvance = !empty($distribution['is_advance'])
                     || (isset($distribution['work_order_advance_id']) && in_array($distribution['work_order_advance_id'], $advanceIds));
@@ -188,7 +195,7 @@ class SaleFinanceService
                     $advId = $matchAdv?->id;
                 }
 
-                PaymentDistribution::create([
+                $createdDist = PaymentDistribution::create([
                     'finance_record_id' => $financeRecord->id,
                     'account_id' => $distribution['account_id'],
                     'amount' => $distribution['amount'],
@@ -216,8 +223,8 @@ class SaleFinanceService
                             'metadata->applied_to_invoice' => true,
                         ]);
                 } else {
-                    // ✅ Saldo real ingresado al facturar
-                    $account = Account::find($distribution['account_id']);
+                    // ✅ Saldo real ingresado al facturar (con bloqueo de cuenta para atomicidad)
+                    $account = Account::lockForUpdate()->find($distribution['account_id']);
                     if ($account) {
                         $account->updateBalance($distribution['amount'], FinanceRecord::TYPE_INCOME);
                     }
@@ -233,6 +240,9 @@ class SaleFinanceService
                             'document_number' => $sale->document_number,
                             'payment_method' => $distribution['payment_method'],
                             'finance_record_id' => $financeRecord->id,
+                            'payment_distribution_id' => $createdDist->id,
+                            'is_mixed_payment' => $nonAdvanceLegsCount > 1,
+                            'accounts_count' => max(1, $nonAdvanceLegsCount),
                             'work_order_id' => $sale->work_order_id,
                             'work_order_number' => $sale->work_order_number,
                             'total_sale' => (float) $sale->total,
@@ -271,7 +281,7 @@ class SaleFinanceService
                     'is_advance' => false,
                 ]);
 
-                $account = Account::find($accountId);
+                $account = Account::lockForUpdate()->find($accountId);
                 if ($account) {
                     $account->updateBalance($balanceToCollectToday, FinanceRecord::TYPE_INCOME);
                 }
@@ -303,7 +313,7 @@ class SaleFinanceService
                     'is_advance' => false,
                 ]);
 
-                $account = Account::find($accountId);
+                $account = Account::lockForUpdate()->find($accountId);
                 if ($account) {
                     $account->updateBalance((float) $sale->total, FinanceRecord::TYPE_INCOME);
                 }
@@ -323,6 +333,7 @@ class SaleFinanceService
                 );
             }
         }
+        });
     }
 
     /**

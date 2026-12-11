@@ -12,6 +12,7 @@ use Illuminate\Support\Str;
 use App\Models\Config\Sucursale;
 
 use App\Models\WorkOrder\WorkOrder;
+use App\Services\Finance\MovementConsolidationService;
 
 class FinanzasController extends Controller
 {
@@ -111,8 +112,24 @@ class FinanzasController extends Controller
         $perPage = max(1, min((int) $request->input('per_page', 25), 100));
         $currentPage = max(1, (int) $request->input('page', 1));
 
-        // Paginación continua para Scroll Infinito en todos los filtros (con o sin mes seleccionado)
-        $total = (clone $query)->count();
+        // Consolidar pagos mixtos de ventas (1 fila por factura) antes de paginar para que nunca se partan tramos entre páginas
+        $consolidationService = app(MovementConsolidationService::class);
+        $lightRows = (clone $query)->select(['id', 'movable_type', 'movable_id', 'type'])->get();
+
+        $groupedIds = [];
+        $groupOrder = [];
+        foreach ($lightRows as $row) {
+            $gKey = $consolidationService->isConsolidatableSaleIncome($row)
+                ? 'sale_income_' . (int) $row->movable_id
+                : 'single_' . (int) $row->id;
+            if (!isset($groupedIds[$gKey])) {
+                $groupedIds[$gKey] = [];
+                $groupOrder[] = $gKey;
+            }
+            $groupedIds[$gKey][] = (int) $row->id;
+        }
+
+        $total = count($groupOrder);
         $matchesOtherMonths = 0;
         $matchesOtherTypes = 0;
 
@@ -126,10 +143,24 @@ class FinanzasController extends Controller
         }
 
         $lastPage = max(1, (int) ceil($total / $perPage));
+        $pageKeys = array_slice($groupOrder, ($currentPage - 1) * $perPage, $perPage);
 
-        $movements = $query->skip(($currentPage - 1) * $perPage)
-            ->take($perPage)
-            ->get();
+        $pageMovementIds = [];
+        foreach ($pageKeys as $k) {
+            foreach ($groupedIds[$k] as $mid) {
+                $pageMovementIds[] = $mid;
+            }
+        }
+
+        $movements = collect();
+        if (!empty($pageMovementIds)) {
+            $rawPageMovements = (clone $query)
+                ->whereIn('id', $pageMovementIds)
+                ->get();
+
+            $allAccounts = Account::all()->keyBy('id');
+            $movements = $consolidationService->consolidateCollection($rawPageMovements, $allAccounts)->values();
+        }
 
         $hasMore = $currentPage < $lastPage;
 
@@ -317,6 +348,10 @@ class FinanzasController extends Controller
                     Log::warning('Error loading account names for movement: ' . $e->getMessage());
                 }
             }
+
+            // Consolidar ventas con pago mixto en 1 sola fila con desglose por cuenta para el PDF listado
+            $consolidationService = app(MovementConsolidationService::class);
+            $movements = $consolidationService->consolidateCollection($movements, $allAccounts)->values();
 
             // Calcular resumen general de todos los movimientos
             $summary = [
@@ -570,6 +605,54 @@ class FinanzasController extends Controller
                 }
             }
 
+            $consolidationService = app(MovementConsolidationService::class);
+            $consolidatedInfo = $consolidationService->resolveConsolidatedDetail($movement);
+
+            // Si corresponde a una venta con pago mixto, reflejar total consolidado y desglose por cuenta
+            $movement->is_mixed_payment = $consolidatedInfo['is_mixed_payment'];
+            $movement->accounts_count = $consolidatedInfo['accounts_count'];
+            $movement->payment_breakdown = $consolidatedInfo['payment_breakdown'];
+            $movement->consolidated_movement_ids = $consolidatedInfo['consolidated_movement_ids'];
+
+            if ($consolidatedInfo['is_mixed_payment']) {
+                $movement->amount = $consolidatedInfo['total_amount'];
+                // Unificar adjuntos de todos los tramos + adjuntos de la venta en cada tramo si corresponde
+                $saleLevelAttachments = collect();
+                if ($sourceType === 'sale' && $sourceData && $sourceData->attachments) {
+                    foreach ($sourceData->attachments as $att) {
+                        $cleanPath = ltrim(str_replace('storage/', '', (string) ($att->file_path ?? '')), '/');
+                        $urlPath = implode('/', array_map('rawurlencode', explode('/', $cleanPath)));
+                        $fullUrl = $cleanPath !== '' ? (request()->getScheme() . '://' . request()->getHttpHost() . "/storage/{$urlPath}") : '';
+                        $saleLevelAttachments->push([
+                            'id' => $att->id,
+                            'file_name' => $att->file_name ?? basename($cleanPath),
+                            'original_name' => $att->original_name ?? $att->file_name ?? basename($cleanPath),
+                            'file_path' => $att->file_path ?? '',
+                            'mime_type' => $att->mime_type ?? '',
+                            'file_size' => $att->file_size ?? 0,
+                            'url' => $fullUrl,
+                            'download_url' => $fullUrl,
+                            'is_image' => str_starts_with((string) ($att->mime_type ?? ''), 'image/')
+                                || (bool) preg_match('/\.(jpg|jpeg|png|webp|gif)$/i', (string) ($att->file_name ?? $cleanPath)),
+                        ]);
+                    }
+                }
+
+                $enrichedBreakdown = [];
+                foreach ($consolidatedInfo['payment_breakdown'] as $leg) {
+                    if (empty($leg['voucher']['attachments']) && $saleLevelAttachments->isNotEmpty()) {
+                        $leg['voucher'] = [
+                            'count' => $saleLevelAttachments->count(),
+                            'attachments' => $saleLevelAttachments->values()->all(),
+                            'shared_from_sale' => true,
+                        ];
+                    }
+                    $enrichedBreakdown[] = $leg;
+                }
+                $consolidatedInfo['payment_breakdown'] = $enrichedBreakdown;
+                $movement->payment_breakdown = $enrichedBreakdown;
+            }
+
             return response()->json([
                 'status' => 'success',
                 'movement' => $movement,
@@ -581,6 +664,10 @@ class FinanzasController extends Controller
                 'vehicle' => $vehicle,
                 'transfer_info' => $transferInfo,
                 'totals' => $totals,
+                'is_mixed_payment' => $consolidatedInfo['is_mixed_payment'],
+                'accounts_count' => $consolidatedInfo['accounts_count'],
+                'payment_breakdown' => $consolidatedInfo['payment_breakdown'],
+                'consolidated_movement_ids' => $consolidatedInfo['consolidated_movement_ids'],
             ]);
         } catch (\Exception $e) {
             Log::error('Error en getMovementDetail: ' . $e->getMessage() . ' en ' . $e->getFile() . ':' . $e->getLine());
@@ -610,9 +697,16 @@ class FinanzasController extends Controller
             $movementType = $movement->type; // 'income', 'expense', 'transfer'
             $movement->type_string = $movementType;
 
+            // Resolver consolidación de pagos mixtos para el comprobante individual
+            $consolidationService = app(MovementConsolidationService::class);
+            $consolidatedInfo = $consolidationService->resolveConsolidatedDetail($movement);
+
             // Determinar nombre de la cuenta o cuentas
             $accountName = 'N/A';
-            if ($movementType === 'transfer' && is_array($movement->metadata)) {
+            if ($consolidatedInfo['is_mixed_payment']) {
+                $movement->amount = $consolidatedInfo['total_amount'];
+                $accountName = "Pago Mixto ({$consolidatedInfo['accounts_count']} cuentas)";
+            } elseif ($movementType === 'transfer' && is_array($movement->metadata)) {
                 $fromAcc = $movement->metadata['from_account_name'] ?? 'N/A';
                 $toAcc = $movement->metadata['to_account_name'] ?? 'N/A';
                 $accountName = "{$fromAcc} → {$toAcc}";
@@ -675,7 +769,9 @@ class FinanzasController extends Controller
                 'movement' => $movement,
                 'type_string' => $movementType,
                 'account_name' => $accountName,
-                'logoBase64' => $logoBase64
+                'logoBase64' => $logoBase64,
+                'is_mixed_payment' => $consolidatedInfo['is_mixed_payment'],
+                'payment_breakdown' => $consolidatedInfo['payment_breakdown'],
             ]);
 
             return $pdf->download('comprobante_' . $movementType . '_' . $id . '.pdf');
@@ -901,6 +997,10 @@ class FinanzasController extends Controller
                 ] : null;
             }
 
+            // Consolidar ventas con pago mixto en 1 sola fila con desglose detallado por cuenta
+            $consolidationService = app(MovementConsolidationService::class);
+            $movements = $consolidationService->consolidateCollection($movements, $allAccounts)->values();
+
             $totalIncome = round((float) $movements->where('type', 'income')->sum('amount'), 2);
             $totalExpense = round((float) $movements->where('type', 'expense')->sum('amount'), 2);
             $totalTransfer = round((float) $movements->where('type', 'transfer')->sum('amount'), 2);
@@ -925,7 +1025,79 @@ class FinanzasController extends Controller
         try {
             \Illuminate\Support\Facades\DB::beginTransaction();
 
-            $movement = FinancialMovement::with(['movable'])->findOrFail($id);
+            $movement = FinancialMovement::with(['movable'])->lockForUpdate()->findOrFail($id);
+            $consolidationService = app(MovementConsolidationService::class);
+
+            // Si corresponde a una venta con pago mixto (múltiples tramos), actualizar atómicamente todos los tramos
+            if ($consolidationService->isConsolidatableSaleIncome($movement)) {
+                $siblingLegs = FinancialMovement::where('type', 'income')
+                    ->where('movable_type', $movement->movable_type)
+                    ->where('movable_id', $movement->movable_id)
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($siblingLegs->count() > 1 || ($request->has('payments') && is_array($request->payments) && count($request->payments) > 1)) {
+                    $sale = $movement->movable ?: \App\Models\Sales\Sale::find($movement->movable_id);
+                    if ($sale && $request->has('payments') && is_array($request->payments) && count($request->payments) > 0) {
+                        $normalizedDists = collect($request->payments)->map(function ($p) {
+                            return [
+                                'account_id' => (int) ($p['account_id'] ?? 1),
+                                'amount' => round((float) ($p['amount'] ?? 0), 2),
+                                'payment_method' => $p['payment_method'] ?? 'Efectivo',
+                            ];
+                        })->filter(fn ($d) => $d['amount'] > 0)->values()->all();
+
+                        if (!empty($normalizedDists)) {
+                            if ($request->filled('entry_date')) {
+                                $sale->service_date = substr((string) $request->entry_date, 0, 10);
+                                $sale->save();
+                            }
+
+                            $saleFinance = app(\App\Services\Sales\SaleFinanceService::class);
+                            $saleFinance->processFinancialRecord($sale, [
+                                'payment_distributions' => $normalizedDists,
+                                'payment_method' => $saleFinance->resolveSalePaymentMethod(['payment_distributions' => $normalizedDists]),
+                            ], auth()->id() ?? 1);
+
+                            \Illuminate\Support\Facades\DB::commit();
+
+                            return response()->json([
+                                'status' => 200,
+                                'message' => 'Movimiento mixto actualizado atómicamente',
+                                'movement' => FinancialMovement::where('movable_type', get_class($sale))
+                                    ->where('movable_id', $sale->id)
+                                    ->first(),
+                            ]);
+                        }
+                    } elseif ($siblingLegs->count() > 1) {
+                        // Actualización de fecha / referencias sobre todos los tramos hermanos
+                        foreach ($siblingLegs as $leg) {
+                            if ($request->filled('entry_date')) {
+                                $leg->entry_date = substr((string) $request->entry_date, 0, 10);
+                            }
+                            $legMeta = is_array($leg->metadata) ? $leg->metadata : [];
+                            if ($request->has('work_order_number')) {
+                                $legMeta['work_order_number'] = $request->work_order_number;
+                                $legMeta['work_order'] = $request->work_order_number;
+                            }
+                            if ($request->has('invoice_number')) {
+                                $legMeta['invoice_number'] = $request->invoice_number;
+                                $legMeta['invoice'] = $request->invoice_number;
+                            }
+                            $leg->metadata = $legMeta;
+                            $leg->save();
+                        }
+
+                        \Illuminate\Support\Facades\DB::commit();
+
+                        return response()->json([
+                            'status' => 200,
+                            'message' => 'Movimiento consolidado actualizado correctamente',
+                            'movement' => $movement->fresh(),
+                        ]);
+                    }
+                }
+            }
 
             $oldAccountId = $movement->account_id;
             $oldAmount = (float) $movement->amount;
@@ -1087,6 +1259,44 @@ class FinanzasController extends Controller
         try {
             \Illuminate\Support\Facades\DB::transaction(function () use ($id) {
                 $movement = FinancialMovement::with(['movable'])->lockForUpdate()->findOrFail($id);
+                $consolidationService = app(MovementConsolidationService::class);
+
+                // Si es una venta con pago mixto (múltiples tramos), revertir y eliminar TODOS los tramos atómicamente
+                if ($consolidationService->isConsolidatableSaleIncome($movement)) {
+                    $legs = FinancialMovement::where('type', 'income')
+                        ->where('movable_type', $movement->movable_type)
+                        ->where('movable_id', $movement->movable_id)
+                        ->lockForUpdate()
+                        ->get();
+
+                    $financeRecordIds = [];
+                    foreach ($legs as $leg) {
+                        if ($leg->account_id) {
+                            $acc = Account::lockForUpdate()->find($leg->account_id);
+                            if ($acc) {
+                                $acc->decrement('saldo_actual', (float) $leg->amount);
+                            }
+                        }
+                        if (is_array($leg->metadata) && !empty($leg->metadata['finance_record_id'])) {
+                            $financeRecordIds[] = (int) $leg->metadata['finance_record_id'];
+                        }
+                    }
+
+                    $financeRecordIds = array_values(array_unique($financeRecordIds));
+                    if (!empty($financeRecordIds)) {
+                        \App\Models\Finance\PaymentDistribution::whereIn('finance_record_id', $financeRecordIds)
+                            ->where(function ($q) {
+                                $q->whereNull('is_advance')->orWhere('is_advance', false);
+                            })
+                            ->delete();
+                        \App\Models\Finance\FinanceRecord::whereIn('id', $financeRecordIds)->delete();
+                    }
+
+                    FinancialMovement::whereIn('id', $legs->pluck('id')->all())->delete();
+
+                    return;
+                }
+
                 $amount = (float) $movement->amount;
 
                 // 1. Revertir impacto contable en accounts.saldo_actual

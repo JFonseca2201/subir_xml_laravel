@@ -135,13 +135,13 @@ class CreditNoteController extends Controller
                     }
                 }
 
-                // 4. Reversión contable en cuentas (si aplica)
+                // 4. Reversión contable atómica en todas las cuentas (soporta pagos mixtos)
                 if ($creditNote->reverse_balance && $sale->financeRecord) {
                     $finRecord = $sale->financeRecord;
                     if ($finRecord->paymentDistributions && $finRecord->paymentDistributions->count() > 0) {
                         foreach ($finRecord->paymentDistributions as $dist) {
                             if ($dist->account_id && $dist->amount > 0) {
-                                $account = Account::find($dist->account_id);
+                                $account = Account::lockForUpdate()->find($dist->account_id);
                                 if ($account) {
                                     $account->decrement('saldo_actual', $dist->amount);
                                     FinancialMovement::create([
@@ -152,7 +152,13 @@ class CreditNoteController extends Controller
                                         'description' => "Reversión por Nota de Crédito #{$docNumber} sobre Factura #{$sale->document_number}",
                                         'movable_type' => CreditNote::class,
                                         'movable_id' => $creditNote->id,
-                                        'user_id' => Auth::id() ?? $sale->user_id,
+                                        'metadata' => [
+                                            'credit_note_number' => $docNumber,
+                                            'sale_id' => $sale->id,
+                                            'invoice_number' => $sale->document_number,
+                                            'payment_distribution_id' => $dist->id,
+                                            'payment_method' => $dist->payment_method,
+                                        ],
                                     ]);
                                     Log::info("[NC] Saldo revertido en cuenta #{$account->id} (-{$dist->amount}) con FinancialMovement");
                                 }

@@ -643,16 +643,18 @@ class SaleUpdateService
         }
 
         DB::transaction(function () use ($sale, $cancellationReason) {
-            // 1. Reversar movimientos de cuentas y registros financieros
+            // 1. Reversar movimientos de cuentas y registros financieros de todos los tramos de forma atómica
+            $financeRecordId = null;
             if ($sale->financeRecord) {
                 $financeRecord = $sale->financeRecord;
+                $financeRecordId = $financeRecord->id;
 
                 foreach ($financeRecord->paymentDistributions as $distribution) {
                     // No revertir distribuciones que corresponden a anticipos previos de OT (ese dinero sigue en la OT)
                     if (!empty($distribution->is_advance)) {
                         continue;
                     }
-                    $account = Account::find($distribution->account_id);
+                    $account = Account::lockForUpdate()->find($distribution->account_id);
                     if ($account) {
                         $account->updateBalance($distribution->amount, FinanceRecord::TYPE_EXPENSE);
                     }
@@ -662,9 +664,13 @@ class SaleUpdateService
                 $financeRecord->delete();
             }
 
-            // 2. Eliminar movimientos financieros asociados
-            if (method_exists($sale, 'financialMovement')) {
-                $sale->financialMovement()->delete();
+            // 2. Eliminar TODOS los tramos de movimientos financieros asociados a la venta (incluye pagos mixtos)
+            FinancialMovement::where('movable_type', get_class($sale))
+                ->where('movable_id', $sale->id)
+                ->delete();
+
+            if ($financeRecordId) {
+                FinancialMovement::where('metadata->finance_record_id', $financeRecordId)->delete();
             }
 
             // 3. Revertir stock si era una venta activa (nunca para cotizaciones ni borradores ni ya canceladas)

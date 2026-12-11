@@ -208,22 +208,59 @@ class ProductReturnController extends Controller
                 $sale->tax_amount = round($calculatedTax, 2);
                 $sale->total = round($calculatedTotal, 2);
 
-                // 3. Lógica Financiera (Caja / Cuentas)
+                // 3. Lógica Financiera atómica (Caja / Cuentas — soporta devoluciones de ventas con pago mixto)
                 if ($request->refund_amount > 0) {
-                    // Si la venta fue pagada o tiene abonos, retiramos el dinero de la cuenta
+                    // Si la venta fue pagada o tiene abonos, retiramos el dinero de la(s) cuenta(s) correspondiente(s)
                     if (in_array($sale->payment_status, ['paid', 'partial'])) {
+                        $refundRemaining = round((float) $request->refund_amount, 2);
+                        $refundLegs = [];
 
-                        $defaultCashAccount = Account::where('type', 'cash')->first() ?? Account::first();
-                        $accountId = $request->account_id ?? ($defaultCashAccount?->id ?? 1);
-                        $account = Account::find($accountId);
-                        $resolvedPaymentMethod = ($account && $account->type === 'cash') ? 'cash' : 'transfer';
+                        if ($request->filled('account_id')) {
+                            $acc = Account::lockForUpdate()->find($request->account_id);
+                            $accId = $acc?->id ?? (Account::where('type', 'cash')->value('id') ?? Account::value('id') ?? 1);
+                            $refundLegs[] = [
+                                'account_id' => $accId,
+                                'amount' => $refundRemaining,
+                                'payment_method' => ($acc && $acc->type === 'cash') ? 'cash' : 'transfer',
+                            ];
+                        } else {
+                            // Si no se especificó cuenta, distribuir la devolución sobre las cuentas originales de la venta
+                            $saleDists = $sale->financeRecord?->paymentDistributions ?? collect();
+                            if ($saleDists->count() > 0) {
+                                foreach ($saleDists as $dist) {
+                                    if ($refundRemaining <= 0) {
+                                        break;
+                                    }
+                                    $take = min($refundRemaining, round((float) $dist->amount, 2));
+                                    if ($take > 0) {
+                                        $refundLegs[] = [
+                                            'account_id' => $dist->account_id,
+                                            'amount' => $take,
+                                            'payment_method' => $dist->payment_method ?: 'cash',
+                                        ];
+                                        $refundRemaining = round($refundRemaining - $take, 2);
+                                    }
+                                }
+                            }
+
+                            if ($refundRemaining > 0) {
+                                $defaultCashAccount = Account::lockForUpdate()->where('type', 'cash')->first() ?? Account::lockForUpdate()->first();
+                                $refundLegs[] = [
+                                    'account_id' => $defaultCashAccount?->id ?? 1,
+                                    'amount' => $refundRemaining,
+                                    'payment_method' => ($defaultCashAccount && $defaultCashAccount->type === 'cash') ? 'cash' : 'transfer',
+                                ];
+                            }
+                        }
+
+                        $primaryLeg = $refundLegs[0];
 
                         // Crear el registro de egreso (EXPENSE)
                         $financeRecord = FinanceRecord::create([
                             'entry_date' => now()->format('Y-m-d'),
                             'type' => FinanceRecord::TYPE_EXPENSE,
-                            'account_id' => $accountId,
-                            'payment_method' => $resolvedPaymentMethod,
+                            'account_id' => $primaryLeg['account_id'],
+                            'payment_method' => count($refundLegs) > 1 ? 'mixto' : $primaryLeg['payment_method'],
                             'amount' => $request->refund_amount,
                             'work_order_number' => $sale->document_number,
                             'invoice_number' => $returnNumber,
@@ -231,32 +268,35 @@ class ProductReturnController extends Controller
                             'user_id' => $userId,
                         ]);
 
-                        // Crear distribución de pago
-                        PaymentDistribution::create([
-                            'finance_record_id' => $financeRecord->id,
-                            'account_id' => $accountId,
-                            'amount' => $request->refund_amount,
-                            'payment_method' => $resolvedPaymentMethod,
-                        ]);
+                        foreach ($refundLegs as $leg) {
+                            PaymentDistribution::create([
+                                'finance_record_id' => $financeRecord->id,
+                                'account_id' => $leg['account_id'],
+                                'amount' => $leg['amount'],
+                                'payment_method' => $leg['payment_method'],
+                            ]);
 
-                        // Actualizar el saldo de la cuenta
-                        if ($account) {
-                            $account->updateBalance($request->refund_amount, FinanceRecord::TYPE_EXPENSE);
-                        }
+                            $account = Account::lockForUpdate()->find($leg['account_id']);
+                            if ($account) {
+                                $account->updateBalance($leg['amount'], FinanceRecord::TYPE_EXPENSE);
+                            }
 
-                        // Registrar movimiento financiero asociado a la devolución
-                        if (method_exists($return, 'registerMovement')) {
-                            $return->registerMovement(
-                                $accountId,
-                                'expense',
-                                $request->refund_amount,
-                                'Devolución de Venta: ' . $sale->document_number,
-                                now()->format('Y-m-d'),
-                                [
-                                    'document_number' => $returnNumber,
-                                    'finance_record_id' => $financeRecord->id,
-                                ]
-                            );
+                            if (method_exists($return, 'registerMovement')) {
+                                $return->registerMovement(
+                                    $leg['account_id'],
+                                    'expense',
+                                    $leg['amount'],
+                                    'Devolución de Venta: ' . $sale->document_number,
+                                    now()->format('Y-m-d'),
+                                    [
+                                        'document_number' => $returnNumber,
+                                        'invoice_number' => $sale->document_number,
+                                        'sale_id' => $sale->id,
+                                        'finance_record_id' => $financeRecord->id,
+                                        'payment_method' => $leg['payment_method'],
+                                    ]
+                                );
+                            }
                         }
                     }
                 }

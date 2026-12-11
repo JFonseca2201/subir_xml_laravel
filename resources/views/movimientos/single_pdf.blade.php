@@ -115,6 +115,49 @@
             color: #f9a825;
         }
 
+        .breakdown-section {
+            margin-top: 24px;
+            margin-bottom: 24px;
+        }
+
+        .breakdown-title {
+            font-size: 12px;
+            font-weight: bold;
+            text-transform: uppercase;
+            color: #334155;
+            margin-bottom: 8px;
+            letter-spacing: 0.4px;
+        }
+
+        table.breakdown-table {
+            width: 100%;
+            border-collapse: collapse;
+            border: 1px solid #e2e8f0;
+        }
+
+        table.breakdown-table th {
+            background-color: #f8fafc;
+            color: #475569;
+            font-size: 11px;
+            text-transform: uppercase;
+            text-align: left;
+            padding: 8px 10px;
+            border-bottom: 1px solid #cbd5e1;
+        }
+
+        table.breakdown-table td {
+            padding: 8px 10px;
+            font-size: 12px;
+            color: #1e293b;
+            border-bottom: 1px solid #f1f5f9;
+        }
+
+        table.breakdown-table tr.total-row td {
+            background-color: #f8fafc;
+            font-weight: bold;
+            border-top: 2px solid #cbd5e1;
+        }
+
 
 
         .footer {
@@ -200,7 +243,43 @@
             </div>
         </div>
 
-
+        @if(!empty($is_mixed_payment) && !empty($payment_breakdown) && count($payment_breakdown) > 1)
+        <div class="breakdown-section">
+            <div class="breakdown-title">Desglose de Pago por Cuenta ({{ count($payment_breakdown) }} cuentas)</div>
+            <table class="breakdown-table">
+                <thead>
+                    <tr>
+                        <th>Cuenta</th>
+                        <th>Método de Pago</th>
+                        <th>Comprobante</th>
+                        <th style="text-align: right;">Monto</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach($payment_breakdown as $leg)
+                    <tr>
+                        <td style="font-weight: 600;">{{ $leg['account_name'] ?? 'N/A' }}</td>
+                        <td>{{ $leg['payment_method'] ?? '-' }}</td>
+                        <td>
+                            @if(!empty($leg['voucher']['count']) && $leg['voucher']['count'] > 0)
+                                {{ $leg['voucher']['count'] }} adjunto(s)
+                            @else
+                                Sin adjunto
+                            @endif
+                        </td>
+                        <td style="text-align: right; font-weight: 700; color: #2e7d32;">
+                            ${{ number_format((float)($leg['amount'] ?? 0), 2) }}
+                        </td>
+                    </tr>
+                    @endforeach
+                    <tr class="total-row">
+                        <td colspan="3" style="text-align: right;">TOTAL CONSOLIDADO:</td>
+                        <td style="text-align: right; color: #2e7d32;">${{ number_format((float)$movement->amount, 2) }}</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+        @endif
 
         <div class="footer">
             <p>Sistema de Gestión © {{ date('Y') }} | Documento generado automáticamente</p>
