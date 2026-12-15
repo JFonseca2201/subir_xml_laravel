@@ -343,11 +343,24 @@ class InvoiceXmlImportController extends Controller
             ->orderBy('brand', 'asc')
             ->pluck('brand');
 
+        // Marcas más registradas en el sistema (ordenadas por frecuencia real en products)
+        $topBrands = Product::query()
+            ->selectRaw('UPPER(TRIM(brand)) as normalized_brand, COUNT(*) as total_count')
+            ->whereNotNull('brand')
+            ->whereRaw("TRIM(brand) != ''")
+            ->whereRaw("UPPER(TRIM(brand)) NOT IN ('SM', 'S/M', 'N/A', 'NA', 'SIN MARCA', 'GENERICA', 'GENÉRICA')")
+            ->groupByRaw('UPPER(TRIM(brand))')
+            ->orderByDesc('total_count')
+            ->limit(10)
+            ->pluck('normalized_brand')
+            ->values();
+
         return response()->json([
             'status' => 200,
             'suppliers' => $suppliers,
             'categories' => $category,
             'brands' => $brands,
+            'top_brands' => $topBrands,
             'next_internal_number' => $this->generateNextInternalNumber(),
         ]);
     }
