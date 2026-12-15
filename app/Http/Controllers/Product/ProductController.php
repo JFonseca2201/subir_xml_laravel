@@ -427,7 +427,7 @@ class ProductController extends Controller
                 ], 400);
             }
 
-            Excel::import(new \App\Imports\Product\ImportProducts, $file);
+            Excel::import(new \App\Imports\Product\ImportProductsWorkbook, $file);
 
             return response()->json([
                 'status' => 200,
@@ -452,6 +452,25 @@ class ProductController extends Controller
                 'error' => $th->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * GET /api/products/import-template
+     * Descarga el formato oficial de Excel (.xlsx) para importación masiva de productos.
+     */
+    public function downloadImportTemplate()
+    {
+        $service = app(\App\Services\Product\ProductExcelTemplateService::class);
+        $spreadsheet = $service->buildTemplateSpreadsheet();
+        $filename = 'Formato_Importacion_Productos.xlsx';
+
+        return response()->streamDownload(function () use ($spreadsheet) {
+            $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
+            $writer->save('php://output');
+        }, $filename, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            'Cache-Control' => 'max-age=0',
+        ]);
     }
 
     /**
@@ -876,6 +895,110 @@ class ProductController extends Controller
                 'message' => 500,
                 'message_text' => 'Error al eliminar el producto',
                 'error' => $th->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * POST /api/products/xml-catalog/parse
+     * Lee un XML de factura SRI para vista previa de catálogo (sin compras, sin kardex, sin bancos).
+     */
+    public function parseXmlCatalog(Request $request)
+    {
+        $request->validate([
+            'xml' => 'required|file|max:10240',
+        ], [
+            'xml.required' => 'Debe seleccionar un archivo XML de factura.',
+            'xml.file' => 'El archivo enviado no es válido.',
+            'xml.max' => 'El archivo XML no puede superar los 10 MB.',
+        ]);
+
+        try {
+            $file = $request->file('xml');
+            $content = file_get_contents($file->getRealPath());
+
+            if ($content === false || trim($content) === '') {
+                return response()->json([
+                    'status' => 422,
+                    'message' => 'El archivo XML está vacío o no pudo leerse.',
+                ], 422);
+            }
+
+            $service = app(\App\Services\Product\XmlCatalogImportService::class);
+            $parsed = $service->parseXmlForCatalog($content);
+
+            return response()->json([
+                'status' => 200,
+                'message' => 'XML leído correctamente para revisión de catálogo.',
+                'data' => $parsed,
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status' => 422,
+                'message' => $e->getMessage() ?: 'Error al procesar el archivo XML.',
+            ], 422);
+        }
+    }
+
+    /**
+     * POST /api/products/xml-catalog/store
+     * Guarda productos nuevos y actualiza existentes EXCLUSIVAMENTE en el catálogo `products`.
+     * No crea facturas/compras, no registra Kardex ni afecta cuentas bancarias.
+     */
+    public function storeXmlCatalog(Request $request)
+    {
+        $validated = $request->validate([
+            'items' => 'required|array|min:1',
+            'items.*.description' => 'required|string|max:500',
+            'items.*.sku' => 'nullable|string|max:50',
+            'items.*.code_aux' => 'nullable|string|max:100',
+            'items.*.existing_product_id' => 'nullable|integer',
+            'items.*.product_categorie_id' => 'nullable|integer|exists:product_categories,id',
+            'items.*.warehouse_id' => 'nullable|integer|exists:warehouses,id',
+            'items.*.unit_id' => 'nullable|integer|exists:units,id',
+            'items.*.supplier_id' => 'nullable|integer|exists:suppliers,id',
+            'items.*.brand' => 'nullable|string|max:100',
+            'items.*.new_stock' => 'required|numeric|min:0',
+            'items.*.purchase_price' => 'required|numeric|min:0',
+            'items.*.price_sale' => 'required|numeric|min:0',
+            'items.*.max_discount' => 'nullable|numeric|min:0',
+            'items.*.tax_rate' => 'nullable|numeric|min:0|max:100',
+            'items.*.is_taxable' => 'nullable|integer|in:1,2',
+            'defaults' => 'nullable|array',
+            'defaults.product_categorie_id' => 'nullable|integer|exists:product_categories,id',
+            'defaults.warehouse_id' => 'nullable|integer|exists:warehouses,id',
+            'defaults.unit_id' => 'nullable|integer|exists:units,id',
+            'defaults.supplier_id' => 'nullable|integer|exists:suppliers,id',
+            'defaults.brand' => 'nullable|string|max:100',
+            'defaults.invoice_number' => 'nullable|string|max:100',
+        ], [
+            'items.required' => 'Debe seleccionar al menos un producto para guardar.',
+            'items.min' => 'Debe seleccionar al menos un producto para guardar.',
+        ]);
+
+        try {
+            $service = app(\App\Services\Product\XmlCatalogImportService::class);
+            $summary = $service->storeCatalogItems(
+                $validated['items'],
+                $validated['defaults'] ?? []
+            );
+
+            $message = sprintf(
+                'Catálogo actualizado: %d producto(s) creado(s) y %d existente(s) actualizado(s).',
+                $summary['created'],
+                $summary['updated']
+            );
+
+            return response()->json([
+                'status' => 200,
+                'message' => $message,
+                'summary' => $summary,
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status' => 500,
+                'message' => 'Error al guardar productos en el catálogo: ' . $e->getMessage(),
+                'error' => $e->getMessage(),
             ], 500);
         }
     }

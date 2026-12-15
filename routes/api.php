@@ -144,6 +144,9 @@ Route::group(
         Route::get('products/search', [ProductController::class, 'search']);
         Route::get('products/config', [ProductController::class, 'config']);
         Route::get('products/brands', [ProductController::class, 'brands']);
+        Route::get('products/import-template', [ProductController::class, 'downloadImportTemplate']);
+        Route::post('products/xml-catalog/parse', [ProductController::class, 'parseXmlCatalog']);
+        Route::post('products/xml-catalog/store', [ProductController::class, 'storeXmlCatalog']);
         Route::post('products/process', [InvoiceXmlImportController::class, 'processInvoice']);
         Route::resource('products', ProductController::class);
 
