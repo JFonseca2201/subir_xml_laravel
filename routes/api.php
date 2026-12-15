@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\Finance\AccountController;
 use App\Http\Controllers\Api\Aporte\AporteController;
+use App\Http\Controllers\Api\Employee\AttendanceVacationController;
 use App\Http\Controllers\Api\Employee\EmployeeExpenseController;
 use App\Http\Controllers\Api\Finance\CajaDiaria\DailyCashCountController;
 //use App\Http\Controllers\Api\Employee\EmployeePaymentController;
@@ -176,6 +177,21 @@ Route::group(
         Route::resource('employees', EmployeeController::class);
         Route::post('employees/{id}/restore', [EmployeeController::class, 'restore']);
         Route::delete('employees/{id}/force-delete', [EmployeeController::class, 'forceDelete']);
+
+        // ============= RUTAS DE CONTROL DE ASISTENCIAS, NOVEDADES Y VACACIONES ==============
+        Route::get('attendance-vacations/summary', [AttendanceVacationController::class, 'summary']);
+        Route::get('attendance-vacations/novelties', [AttendanceVacationController::class, 'indexNovelties']);
+        Route::post('attendance-vacations/novelties', [AttendanceVacationController::class, 'storeNovelty']);
+        Route::delete('attendance-vacations/novelties/{id}', [AttendanceVacationController::class, 'destroyNovelty'])->whereNumber('id');
+        Route::get('attendance-vacations/novelties/{id}/voucher', [AttendanceVacationController::class, 'viewNoveltyVoucher'])->whereNumber('id');
+        Route::get('attendance-vacations/attendances', [AttendanceVacationController::class, 'indexAttendances']);
+        Route::post('attendance-vacations/attendances', [AttendanceVacationController::class, 'storeAttendance']);
+        Route::delete('attendance-vacations/attendances/{id}', [AttendanceVacationController::class, 'destroyAttendance'])->whereNumber('id');
+        Route::get('attendance-vacations/movements', [AttendanceVacationController::class, 'indexMovements']);
+        Route::get('attendance-vacations/employees/{employeeId}/kardex', [AttendanceVacationController::class, 'employeeKardex'])->whereNumber('employeeId');
+        Route::post('attendance-vacations/vacations/movements', [AttendanceVacationController::class, 'storeVacationMovement']);
+        Route::get('attendance-vacations/schedules', [AttendanceVacationController::class, 'getSchedules']);
+        Route::put('attendance-vacations/schedules', [AttendanceVacationController::class, 'updateSchedules']);
 
         // ============= RUTAS DE GASTOS DE EMPLEADOS ==========
         Route::get('employee-expenses', [EmployeeExpenseController::class, 'index']);

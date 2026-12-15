@@ -5,6 +5,7 @@ namespace App\Models\Employee;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use App\Models\User;
 
 class Employee extends Model
@@ -64,5 +65,35 @@ class Employee extends Model
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class , 'created_by');
+    }
+
+    public function getFullNameAttribute(): string
+    {
+        return trim(($this->first_name ?? '') . ' ' . ($this->last_name ?? ''));
+    }
+
+    public function attendances(): HasMany
+    {
+        return $this->hasMany(EmployeeAttendance::class, 'employee_id');
+    }
+
+    public function vacationBalances(): HasMany
+    {
+        return $this->hasMany(EmployeeVacationBalance::class, 'employee_id');
+    }
+
+    public function vacationMovements(): HasMany
+    {
+        return $this->hasMany(EmployeeVacationMovement::class, 'employee_id');
+    }
+
+    public function workSchedules(): HasMany
+    {
+        return $this->hasMany(WorkSchedule::class, 'employee_id');
+    }
+
+    public function novelties(): HasMany
+    {
+        return $this->hasMany(EmployeeNovelty::class, 'employee_id');
     }
 }
