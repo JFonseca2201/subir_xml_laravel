@@ -347,6 +347,53 @@ class AttendanceVacationService
             ];
         }
 
+        $pendingVoucherNovelties = EmployeeNovelty::with(['employee'])
+            ->where('period_year', $periodYear)
+            ->whereIn('employee_id', $employees->pluck('id'))
+            ->whereIn('novelty_type', [
+                EmployeeNovelty::TYPE_ENFERMEDAD_COMPROBANTE,
+                EmployeeNovelty::TYPE_CALAMIDAD_JUSTIFICADA,
+            ])
+            ->where(function ($q) {
+                $q->where('has_voucher', false)
+                    ->orWhereNull('voucher_path')
+                    ->orWhere('voucher_path', '');
+            })
+            ->orderByDesc('novelty_date')
+            ->orderByDesc('id')
+            ->get()
+            ->map(function (EmployeeNovelty $n) use ($balances, $today) {
+                $deadlineMeta = $this->computeVoucherDeadlineMeta($n, $today);
+                $empBalance = $balances->get($n->employee_id);
+
+                return [
+                    'id' => $n->id,
+                    'employee_id' => $n->employee_id,
+                    'employee_name' => $n->employee?->full_name ?? 'Empleado',
+                    'employee_position' => $n->employee?->position ?? '',
+                    'novelty_date' => $n->novelty_date?->format('Y-m-d'),
+                    'novelty_type' => $n->novelty_type,
+                    'entry_mode' => $n->entry_mode,
+                    'hours' => (float) $n->hours,
+                    'reason' => $n->reason,
+                    'notes' => $n->notes,
+                    'has_voucher' => (bool) $n->has_voucher,
+                    'voucher_reference' => $n->voucher_reference,
+                    'has_voucher_file' => false,
+                    'employee_available_hours' => $empBalance ? (float) $empBalance->available_hours : 80.0,
+                    'voucher_due_date' => $deadlineMeta['voucher_due_date'],
+                    'is_voucher_pending' => $deadlineMeta['is_voucher_pending'],
+                    'is_voucher_overdue' => $deadlineMeta['is_voucher_overdue'],
+                    'voucher_days_remaining' => $deadlineMeta['voucher_days_remaining'],
+                    'voucher_deadline_label' => $deadlineMeta['voucher_deadline_label'],
+                    'can_convert_overdue' => $deadlineMeta['can_convert_overdue'],
+                ];
+            })
+            ->values()
+            ->all();
+
+        $overdueVouchersCount = collect($pendingVoucherNovelties)->where('is_voucher_overdue', true)->count();
+
         return [
             'period_year' => $periodYear,
             'reference_date' => $today,
@@ -363,10 +410,13 @@ class AttendanceVacationService
                 'sick_leave_period_count' => $totalSickLeaveCount,
                 'sick_leave_period_hours' => round($totalSickLeaveHours, 2),
                 'vouchers_count' => $totalVouchersCount,
+                'pending_vouchers_count' => count($pendingVoucherNovelties),
+                'overdue_vouchers_count' => $overdueVouchersCount,
             ],
             'alerts' => [
                 'depleted_employees' => $depletedEmployees,
                 'low_balance_employees' => $lowBalanceEmployees,
+                'pending_voucher_novelties' => $pendingVoucherNovelties,
             ],
             'employees' => $rows,
             'schedules' => $this->getWeeklySchedules(null)->values(),
@@ -397,9 +447,27 @@ class AttendanceVacationService
             $vacationHours = max(0, round((float) ($data['vacation_hours_used'] ?? 0), 2));
             $requestedStatus = $data['status'] ?? null;
 
-            // Si el usuario eligió explícitamente "vacaciones_completas" sin indicar horas, usar jornada esperada (o 8h)
+            // Si el usuario eligió explícitamente "vacaciones_completas" sin indicar horas, usar jornada esperada
             if ($requestedStatus === EmployeeAttendance::STATUS_VACACIONES_COMPLETAS && $vacationHours <= 0) {
-                $vacationHours = $expectedHours > 0 ? $expectedHours : EmployeeVacationBalance::DEFAULT_DAILY_HOURS;
+                $vacationHours = $expectedHours;
+            }
+
+            // Buscar registro previo (incluyendo soft-deleted para respetar unique(employee_id, attendance_date))
+            $existingAttendanceRow = EmployeeAttendance::withTrashed()
+                ->where('employee_id', $employee->id)
+                ->whereDate('attendance_date', $dateStr)
+                ->first();
+
+            // Validar tope máximo diario cuando se aplican horas de vacaciones en la asistencia
+            if ($vacationHours > 0) {
+                $this->assertDailyHoursWithinScheduleCap(
+                    $employee,
+                    $dateStr,
+                    $vacationHours,
+                    $requestedStatus === EmployeeAttendance::STATUS_VACACIONES_COMPLETAS,
+                    $existingAttendanceRow && !$existingAttendanceRow->trashed() ? $existingAttendanceRow->id : null,
+                    null
+                );
             }
 
             // Si es falta o justificado sin horas trabajadas ni vacaciones
@@ -429,11 +497,7 @@ class AttendanceVacationService
 
             $status = $this->resolveStatus($workedHours, $vacationHours, $expectedHours, $requestedStatus);
 
-            // Buscar registro previo (incluyendo soft-deleted para respetar unique(employee_id, attendance_date))
-            $attendance = EmployeeAttendance::withTrashed()
-                ->where('employee_id', $employee->id)
-                ->whereDate('attendance_date', $dateStr)
-                ->first();
+            $attendance = $existingAttendanceRow;
 
             $wasTrashed = $attendance && $attendance->trashed();
             $previousVacationHours = ($attendance && !$wasTrashed)
@@ -582,6 +646,21 @@ class AttendanceVacationService
             $attendance = null;
 
             if ($direction === 'debit') {
+                $schedule = $this->getScheduleForDate($employee->id, $date);
+                $expectedHours = (float) $schedule['expected_hours'];
+                $isFullDay = ($data['movement_type'] ?? null) === EmployeeVacationMovement::TYPE_DEBITO_DIA_COMPLETO
+                    || ($expectedHours > 0 && $hours >= $expectedHours);
+
+                // Validar tope máximo acumulado por fecha según work_schedules
+                $this->assertDailyHoursWithinScheduleCap(
+                    $employee,
+                    $dateStr,
+                    $hours,
+                    $isFullDay,
+                    null,
+                    null
+                );
+
                 if (($before + 0.0001) < $hours) {
                     throw ValidationException::withMessages([
                         'hours' => [
@@ -599,12 +678,6 @@ class AttendanceVacationService
                 $balance->available_hours = round((float) $balance->assigned_hours + (float) $balance->adjustment_hours - (float) $balance->used_hours, 2);
                 $balance->updated_by = $userId;
                 $balance->save();
-
-                $schedule = $this->getScheduleForDate($employee->id, $date);
-                $expectedHours = (float) $schedule['expected_hours'];
-                $isFullDay = ($data['movement_type'] ?? null) === EmployeeVacationMovement::TYPE_DEBITO_DIA_COMPLETO
-                    || ($expectedHours > 0 && $hours >= $expectedHours)
-                    || $hours >= EmployeeVacationBalance::DEFAULT_DAILY_HOURS;
 
                 $movementType = $isFullDay
                     ? EmployeeVacationMovement::TYPE_DEBITO_DIA_COMPLETO
@@ -992,7 +1065,7 @@ class AttendanceVacationService
                     : 0.0;
                 $hours = $requestedHours > 0
                     ? $requestedHours
-                    : ($expectedDayHours > 0 ? $expectedDayHours : EmployeeVacationBalance::DEFAULT_DAILY_HOURS);
+                    : $expectedDayHours;
                 $startTime = null;
                 $endTime = null;
             } else {
@@ -1008,6 +1081,20 @@ class AttendanceVacationService
 
             $deductsVacation = EmployeeNovelty::deductsVacationByType($noveltyType);
             $creditsVacation = EmployeeNovelty::creditsVacationByType($noveltyType);
+
+            // Validar tope máximo diario según work_schedules para toda novedad operativa (no aplica a créditos/ajustes +)
+            if (!$creditsVacation) {
+                $isFullDayRequest = $noveltyType === EmployeeNovelty::TYPE_VACACIONES_DIA_COMPLETO
+                    || $entryMode === EmployeeNovelty::ENTRY_MODE_FULL_DAY;
+                $this->assertDailyHoursWithinScheduleCap(
+                    $employee,
+                    $dateStr,
+                    $hours,
+                    $isFullDayRequest,
+                    null,
+                    null
+                );
+            }
 
             $hasVoucher = !empty($data['has_voucher']) || ($voucherFile !== null);
             $voucherReference = !empty($data['voucher_reference']) ? trim((string) $data['voucher_reference']) : null;
@@ -1048,6 +1135,15 @@ class AttendanceVacationService
                 ->whereDate('attendance_date', $dateStr)
                 ->first();
 
+            $requiresVoucherDeadline = in_array($noveltyType, [
+                EmployeeNovelty::TYPE_ENFERMEDAD_COMPROBANTE,
+                EmployeeNovelty::TYPE_CALAMIDAD_JUSTIFICADA,
+            ], true) && !$voucherPath;
+
+            $voucherDueDate = $requiresVoucherDeadline
+                ? $this->calculateWorkingDaysDueDate($employee->id, $date, 2)->format('Y-m-d')
+                : null;
+
             $novelty = EmployeeNovelty::create([
                 'employee_id' => $employee->id,
                 'attendance_id' => $existingAttendance?->id,
@@ -1064,6 +1160,7 @@ class AttendanceVacationService
                 'voucher_reference' => $voucherReference,
                 'voucher_path' => $voucherPath,
                 'voucher_original_name' => $voucherOriginalName,
+                'voucher_due_date' => $voucherDueDate,
                 'reason' => trim((string) $data['reason']),
                 'notes' => !empty($data['notes']) ? trim((string) $data['notes']) : null,
                 'created_by' => $userId,
@@ -1241,6 +1338,52 @@ class AttendanceVacationService
     }
 
     /**
+     * Adjunta o actualiza el comprobante/certificado (PDF o imagen) y referencia de una novedad existente,
+     * sin alterar la bolsa de vacaciones ni tocar compras, inventario o finanzas.
+     */
+    public function updateNoveltyVoucher(int $noveltyId, array $data, ?UploadedFile $voucherFile = null, ?int $userId = null): array
+    {
+        return DB::transaction(function () use ($noveltyId, $data, $voucherFile, $userId) {
+            $novelty = EmployeeNovelty::findOrFail($noveltyId);
+            $date = $novelty->novelty_date ? Carbon::parse($novelty->novelty_date) : now('America/Guayaquil');
+
+            if ($voucherFile) {
+                if ($novelty->voucher_path && Storage::disk('public')->exists($novelty->voucher_path)) {
+                    Storage::disk('public')->delete($novelty->voucher_path);
+                }
+
+                $ext = strtolower($voucherFile->getClientOriginalExtension() ?: 'bin');
+                $safeBase = Str::slug(pathinfo($voucherFile->getClientOriginalName(), PATHINFO_FILENAME)) ?: 'comprobante';
+                $folder = sprintf('employee-novelties/%04d/%02d', $date->year, $date->month);
+                $filename = sprintf('%s_%d_%s.%s', $date->format('Ymd'), $novelty->employee_id, substr($safeBase, 0, 40) . '_' . Str::random(6), $ext);
+                $novelty->voucher_path = $voucherFile->storeAs($folder, $filename, 'public');
+                $novelty->voucher_original_name = $voucherFile->getClientOriginalName();
+                $novelty->has_voucher = true;
+            } elseif (array_key_exists('has_voucher', $data)) {
+                $novelty->has_voucher = (bool) $data['has_voucher'];
+            }
+
+            if (array_key_exists('voucher_reference', $data)) {
+                $ref = trim((string) ($data['voucher_reference'] ?? ''));
+                $novelty->voucher_reference = $ref !== '' ? $ref : null;
+            }
+
+            if (array_key_exists('notes', $data)) {
+                $notes = trim((string) ($data['notes'] ?? ''));
+                $novelty->notes = $notes !== '' ? $notes : null;
+            }
+
+            $novelty->updated_by = $userId;
+            $novelty->save();
+            $novelty->load(['employee', 'creator:id,name,surname', 'attendance']);
+
+            return [
+                'novelty' => $this->serializeNovelty($novelty),
+            ];
+        });
+    }
+
+    /**
      * Calcula las horas exactas de un rango horario (ej. 08:00 a 10:00 => 2.00h).
      */
     public function calculateRangeHours(string $dateStr, string $startTime, string $endTime, int $lunchMinutes = 0): float
@@ -1259,6 +1402,7 @@ class AttendanceVacationService
     public function serializeNovelty(EmployeeNovelty $novelty): array
     {
         $hasFile = !empty($novelty->voucher_path) && Storage::disk('public')->exists($novelty->voucher_path);
+        $deadlineMeta = $this->computeVoucherDeadlineMeta($novelty, null, $hasFile);
 
         return [
             'id' => $novelty->id,
@@ -1274,6 +1418,7 @@ class AttendanceVacationService
             'novelty_date' => $novelty->novelty_date?->format('Y-m-d'),
             'period_year' => (int) $novelty->period_year,
             'novelty_type' => $novelty->novelty_type,
+            'original_novelty_type' => $novelty->original_novelty_type,
             'entry_mode' => $novelty->entry_mode,
             'start_time' => $novelty->start_time ? substr($novelty->start_time, 0, 5) : null,
             'end_time' => $novelty->end_time ? substr($novelty->end_time, 0, 5) : null,
@@ -1284,6 +1429,13 @@ class AttendanceVacationService
             'voucher_reference' => $novelty->voucher_reference,
             'has_voucher_file' => $hasFile,
             'voucher_original_name' => $novelty->voucher_original_name,
+            'voucher_due_date' => $deadlineMeta['voucher_due_date'],
+            'is_voucher_pending' => $deadlineMeta['is_voucher_pending'],
+            'is_voucher_overdue' => $deadlineMeta['is_voucher_overdue'],
+            'voucher_days_remaining' => $deadlineMeta['voucher_days_remaining'],
+            'voucher_deadline_label' => $deadlineMeta['voucher_deadline_label'],
+            'can_convert_overdue' => $deadlineMeta['can_convert_overdue'],
+            'converted_to_vacation_at' => $novelty->converted_to_vacation_at?->toISOString(),
             'reason' => $novelty->reason,
             'notes' => $novelty->notes,
             'created_by_name' => $novelty->relationLoaded('creator') && $novelty->creator
@@ -1291,5 +1443,693 @@ class AttendanceVacationService
                 : null,
             'created_at' => $novelty->created_at?->toISOString(),
         ];
+    }
+
+    /**
+     * Calcula la disponibilidad diaria de horas para un empleado y fecha según work_schedules,
+     * sumando novedades activas y horas de vacaciones en asistencia sin duplicar registros vinculados.
+     */
+    public function getDailyAvailability(
+        int $employeeId,
+        string $dateStr,
+        ?int $excludeAttendanceId = null,
+        ?int $excludeNoveltyId = null
+    ): array {
+        $date = Carbon::parse($dateStr);
+        $formattedDate = $date->format('Y-m-d');
+        $schedule = $this->getScheduleForDate($employeeId, $date);
+        $isWorkingDay = (bool) ($schedule['is_working_day'] ?? false);
+        $expectedHours = $isWorkingDay ? round((float) ($schedule['expected_hours'] ?? 0), 2) : 0.00;
+
+        $noveltiesQuery = EmployeeNovelty::where('employee_id', $employeeId)
+            ->whereDate('novelty_date', $formattedDate)
+            ->where('novelty_type', '!=', EmployeeNovelty::TYPE_CREDITO_AJUSTE_VACACIONES);
+
+        if ($excludeNoveltyId) {
+            $noveltiesQuery->where('id', '!=', $excludeNoveltyId);
+        }
+
+        $novelties = $noveltiesQuery->orderBy('id')->get();
+        $noveltiesHours = round((float) $novelties->sum('hours'), 2);
+
+        // Horas de vacaciones que ya vienen vinculadas a una asistencia para no duplicarlas
+        $linkedAttendanceVacHours = round((float) $novelties
+            ->filter(fn (EmployeeNovelty $n) => $n->deducts_vacation && !empty($n->attendance_id))
+            ->sum('hours'), 2);
+
+        if ($excludeNoveltyId) {
+            $excludedNov = EmployeeNovelty::find($excludeNoveltyId);
+            if ($excludedNov && $excludedNov->deducts_vacation && !empty($excludedNov->attendance_id)) {
+                $linkedAttendanceVacHours = round($linkedAttendanceVacHours + (float) $excludedNov->hours, 2);
+            }
+        }
+
+        $attendanceQuery = EmployeeAttendance::where('employee_id', $employeeId)
+            ->whereDate('attendance_date', $formattedDate);
+
+        if ($excludeAttendanceId) {
+            $attendanceQuery->where('id', '!=', $excludeAttendanceId);
+        }
+
+        $attendance = $attendanceQuery->first();
+        $unlinkedAttVacHours = 0.0;
+        if ($attendance && (float) $attendance->vacation_hours_used > 0) {
+            $unlinkedAttVacHours = max(0.0, round((float) $attendance->vacation_hours_used - $linkedAttendanceVacHours, 2));
+        }
+
+        $registeredHours = round($noveltiesHours + $unlinkedAttVacHours, 2);
+        $remainingHours = $isWorkingDay && $expectedHours > 0
+            ? max(0.0, round($expectedHours - $registeredHours, 2))
+            : 0.0;
+
+        $existingItems = $novelties->map(fn (EmployeeNovelty $n) => [
+            'id' => $n->id,
+            'novelty_type' => $n->novelty_type,
+            'entry_mode' => $n->entry_mode,
+            'start_time' => $n->start_time ? substr($n->start_time, 0, 5) : null,
+            'end_time' => $n->end_time ? substr($n->end_time, 0, 5) : null,
+            'hours' => (float) $n->hours,
+            'reason' => $n->reason,
+        ])->values()->all();
+
+        if ($unlinkedAttVacHours > 0 && $attendance) {
+            $existingItems[] = [
+                'id' => null,
+                'attendance_id' => $attendance->id,
+                'novelty_type' => 'asistencia_vacaciones',
+                'entry_mode' => 'hours',
+                'start_time' => null,
+                'end_time' => null,
+                'hours' => $unlinkedAttVacHours,
+                'reason' => 'Horas de vacaciones registradas en asistencia diaria',
+            ];
+        }
+
+        return [
+            'employee_id' => $employeeId,
+            'date' => $formattedDate,
+            'day_name' => $schedule['day_name'] ?? '',
+            'is_working_day' => $isWorkingDay,
+            'expected_hours' => $expectedHours,
+            'registered_hours' => $registeredHours,
+            'remaining_hours' => $remainingHours,
+            'novelties_count' => $novelties->count() + ($unlinkedAttVacHours > 0 ? 1 : 0),
+            'can_register_full_day' => $isWorkingDay && $expectedHours > 0 && $registeredHours <= 0.0001 && $novelties->isEmpty(),
+            'existing_records' => $existingItems,
+        ];
+    }
+
+    /**
+     * Valida estrictamente que no se exceda la jornada máxima del día según work_schedules,
+     * que no se registre día completo si ya existen horas previas y que no se registre en días no laborables.
+     */
+    protected function assertDailyHoursWithinScheduleCap(
+        Employee $employee,
+        string $dateStr,
+        float $newHours,
+        bool $isFullDayRequest = false,
+        ?int $excludeAttendanceId = null,
+        ?int $excludeNoveltyId = null
+    ): void {
+        $availability = $this->getDailyAvailability($employee->id, $dateStr, $excludeAttendanceId, $excludeNoveltyId);
+        $expected = (float) $availability['expected_hours'];
+        $registered = (float) $availability['registered_hours'];
+        $remaining = (float) $availability['remaining_hours'];
+        $dayName = $availability['day_name'] ?: 'Este día';
+
+        if (!$availability['is_working_day'] || $expected <= 0) {
+            throw ValidationException::withMessages([
+                'novelty_date' => [
+                    "{$dayName} ({$dateStr}) es un día no laborable (0h esperadas); no se pueden registrar novedades ni permisos en esa fecha.",
+                ],
+            ]);
+        }
+
+        if ($newHours <= 0) {
+            throw ValidationException::withMessages([
+                'hours' => ['La cantidad de horas debe ser mayor a 0.'],
+            ]);
+        }
+
+        if ($isFullDayRequest && ($registered > 0.0001 || $availability['novelties_count'] > 0)) {
+            $regTxt = $this->formatHoursShort($registered);
+            $remTxt = $this->formatHoursShort($remaining);
+            $msg = $remaining > 0
+                ? "No se puede registrar día completo el {$dateStr}: {$employee->full_name} ya tiene {$regTxt} registradas en esa fecha; solo puede registrar hasta {$remTxt} adicionales."
+                : "No se puede registrar día completo el {$dateStr}: {$employee->full_name} ya completó las {$this->formatHoursShort($expected)} permitidas en esa fecha.";
+
+            throw ValidationException::withMessages([
+                'hours' => [$msg],
+            ]);
+        }
+
+        if (($registered + $newHours) > ($expected + 0.0001)) {
+            $expTxt = $this->formatHoursShort($expected);
+            $regTxt = $this->formatHoursShort($registered);
+            $remTxt = $this->formatHoursShort($remaining);
+            $newTxt = $this->formatHoursShort($newHours);
+
+            if ($registered <= 0.0001) {
+                $msg = "La jornada máxima de {$dayName} ({$dateStr}) es de {$expTxt}; no se pueden registrar {$newTxt} en esa fecha.";
+            } elseif ($remaining <= 0.0001) {
+                $msg = "{$employee->full_name} ya tiene {$regTxt} registradas el {$dateStr} (jornada máxima {$expTxt}); no puede registrar más horas en esa fecha.";
+            } else {
+                $msg = "{$employee->full_name} ya tiene {$regTxt} registradas el {$dateStr}; solo puede registrar hasta {$remTxt} adicionales en esa fecha (jornada máxima: {$expTxt}).";
+            }
+
+            throw ValidationException::withMessages([
+                'hours' => [$msg],
+            ]);
+        }
+    }
+
+    protected function formatHoursShort(float $hours): string
+    {
+        $rounded = round($hours, 2);
+        $num = fmod($rounded, 1.0) === 0.0
+            ? (string) (int) $rounded
+            : rtrim(rtrim(number_format($rounded, 2, '.', ''), '0'), '.');
+
+        return "{$num}h";
+    }
+
+    /**
+     * Suma N días laborables a una fecha base usando work_schedules (omitiendo días no laborables como domingo).
+     */
+    public function calculateWorkingDaysDueDate(int $employeeId, Carbon $baseDate, int $workingDays = 2): Carbon
+    {
+        $weekly = $this->getWeeklySchedules($employeeId)->keyBy('day_of_week');
+        $cursor = $baseDate->copy()->startOfDay();
+        $added = 0;
+        $safety = 0;
+
+        while ($added < $workingDays && $safety < 31) {
+            $cursor->addDay();
+            $safety++;
+            $sch = $weekly->get((int) $cursor->dayOfWeekIso);
+            $isWorking = $sch ? ((bool) $sch['is_working_day'] && (float) $sch['expected_hours'] > 0) : ($cursor->dayOfWeekIso <= 6);
+            if ($isWorking) {
+                $added++;
+            }
+        }
+
+        return $cursor;
+    }
+
+    /**
+     * Calcula el estado del plazo de 2 días laborables para entrega de certificado médico / comprobante.
+     */
+    public function computeVoucherDeadlineMeta(EmployeeNovelty $novelty, ?string $referenceDate = null, ?bool $hasFileOverride = null): array
+    {
+        $requiresVoucher = in_array($novelty->novelty_type, [
+            EmployeeNovelty::TYPE_ENFERMEDAD_COMPROBANTE,
+            EmployeeNovelty::TYPE_CALAMIDAD_JUSTIFICADA,
+        ], true);
+
+        $hasFile = $hasFileOverride !== null
+            ? $hasFileOverride
+            : (!empty($novelty->voucher_path) && Storage::disk('public')->exists($novelty->voucher_path));
+
+        $dueDate = $novelty->voucher_due_date ? Carbon::parse($novelty->voucher_due_date)->startOfDay() : null;
+        if (!$dueDate && $requiresVoucher && !$hasFile && $novelty->novelty_date) {
+            $dueDate = $this->calculateWorkingDaysDueDate($novelty->employee_id, Carbon::parse($novelty->novelty_date), 2);
+        }
+
+        $isPending = $requiresVoucher && !$hasFile;
+        $today = $referenceDate
+            ? Carbon::parse($referenceDate)->startOfDay()
+            : now('America/Guayaquil')->startOfDay();
+
+        $isOverdue = false;
+        $daysRemaining = null;
+        $label = null;
+
+        if ($isPending && $dueDate) {
+            if ($today->greaterThan($dueDate)) {
+                $isOverdue = true;
+                $overdueDays = (int) $dueDate->diffInDays($today);
+                $daysRemaining = -$overdueDays;
+                $label = $overdueDays === 1 ? 'Vencido hace 1 día' : "Vencido hace {$overdueDays} días";
+            } elseif ($today->equalTo($dueDate)) {
+                $daysRemaining = 0;
+                $label = 'Vence hoy';
+            } else {
+                // Contar días laborables restantes hasta la fecha límite
+                $weekly = $this->getWeeklySchedules($novelty->employee_id)->keyBy('day_of_week');
+                $cursor = $today->copy();
+                $workingLeft = 0;
+                while ($cursor->lessThan($dueDate)) {
+                    $cursor->addDay();
+                    $sch = $weekly->get((int) $cursor->dayOfWeekIso);
+                    if ($sch ? ((bool) $sch['is_working_day'] && (float) $sch['expected_hours'] > 0) : ($cursor->dayOfWeekIso <= 6)) {
+                        $workingLeft++;
+                    }
+                }
+                $daysRemaining = $workingLeft;
+                $label = $workingLeft === 1 ? 'Falta 1 día lab.' : "Faltan {$workingLeft} días lab.";
+            }
+        }
+
+        return [
+            'voucher_due_date' => $dueDate?->format('Y-m-d'),
+            'is_voucher_pending' => $isPending,
+            'is_voucher_overdue' => $isOverdue,
+            'voucher_days_remaining' => $daysRemaining,
+            'voucher_deadline_label' => $label,
+            'can_convert_overdue' => $isOverdue
+                && $novelty->novelty_type === EmployeeNovelty::TYPE_ENFERMEDAD_COMPROBANTE
+                && !$novelty->deducts_vacation,
+        ];
+    }
+
+    /**
+     * Edita una novedad existente (fecha, tipo, rango horario / horas, motivo, observaciones y comprobante)
+     * recalculando atómicamente la diferencia en employee_vacation_balances y registrando en el Kardex.
+     */
+    public function updateNovelty(int $noveltyId, array $data, ?UploadedFile $voucherFile = null, ?int $userId = null): array
+    {
+        return DB::transaction(function () use ($noveltyId, $data, $voucherFile, $userId) {
+            $novelty = EmployeeNovelty::findOrFail($noveltyId);
+            $employee = Employee::whereNull('deleted_at')->findOrFail($novelty->employee_id);
+
+            $oldDateStr = $novelty->novelty_date?->format('Y-m-d') ?? now('America/Guayaquil')->format('Y-m-d');
+            $oldPeriodYear = (int) $novelty->period_year;
+            $oldHours = round((float) $novelty->hours, 2);
+            $oldDeducts = (bool) $novelty->deducts_vacation;
+            $oldCredits = EmployeeNovelty::creditsVacationByType($novelty->novelty_type);
+            $oldSignedImpact = $oldDeducts ? -$oldHours : ($oldCredits ? $oldHours : 0.0);
+
+            $date = isset($data['novelty_date']) ? Carbon::parse($data['novelty_date']) : Carbon::parse($oldDateStr);
+            $dateStr = $date->format('Y-m-d');
+            $periodYear = (int) ($data['period_year'] ?? $date->year);
+            $noveltyType = (string) ($data['novelty_type'] ?? $novelty->novelty_type);
+
+            $schedule = $this->getScheduleForDate($employee->id, $date);
+            $expectedDayHours = (float) ($schedule['expected_hours'] ?? 0);
+
+            $entryMode = $data['entry_mode'] ?? $novelty->entry_mode ?? EmployeeNovelty::ENTRY_MODE_HOURS;
+            $startTime = array_key_exists('start_time', $data)
+                ? (!empty($data['start_time']) ? $this->normalizeTime($data['start_time']) : null)
+                : $novelty->start_time;
+            $endTime = array_key_exists('end_time', $data)
+                ? (!empty($data['end_time']) ? $this->normalizeTime($data['end_time']) : null)
+                : $novelty->end_time;
+            $deductLunch = !empty($data['deduct_lunch']);
+
+            if ($noveltyType === EmployeeNovelty::TYPE_VACACIONES_DIA_COMPLETO || $entryMode === EmployeeNovelty::ENTRY_MODE_FULL_DAY) {
+                $entryMode = EmployeeNovelty::ENTRY_MODE_FULL_DAY;
+                $requestedHours = isset($data['hours']) && $data['hours'] !== '' && $data['hours'] !== null
+                    ? round((float) $data['hours'], 2)
+                    : 0.0;
+                $newHours = $requestedHours > 0 ? $requestedHours : $expectedDayHours;
+                $startTime = null;
+                $endTime = null;
+            } elseif ($entryMode === EmployeeNovelty::ENTRY_MODE_TIME_RANGE) {
+                if (!$startTime || !$endTime) {
+                    throw ValidationException::withMessages([
+                        'start_time' => ['Debes indicar la hora de salida y la hora de regreso para el rango horario.'],
+                    ]);
+                }
+                $newHours = $this->calculateRangeHours($dateStr, $startTime, $endTime, $deductLunch ? (int) ($schedule['lunch_minutes'] ?? 0) : 0);
+                if ($newHours <= 0) {
+                    throw ValidationException::withMessages([
+                        'end_time' => ['La hora de regreso debe ser posterior a la hora de salida.'],
+                    ]);
+                }
+            } else {
+                $entryMode = EmployeeNovelty::ENTRY_MODE_HOURS;
+                $newHours = isset($data['hours']) ? round((float) $data['hours'], 2) : $oldHours;
+                if ($newHours <= 0) {
+                    throw ValidationException::withMessages([
+                        'hours' => ['Ingresa una cantidad de horas mayor a 0.'],
+                    ]);
+                }
+                $startTime = null;
+                $endTime = null;
+            }
+
+            $newDeducts = EmployeeNovelty::deductsVacationByType($noveltyType);
+            $newCredits = EmployeeNovelty::creditsVacationByType($noveltyType);
+            $newSignedImpact = $newDeducts ? -$newHours : ($newCredits ? $newHours : 0.0);
+
+            // Validar tope máximo diario excluyendo la novedad actual (y su asistencia vinculada si existía)
+            if (!$newCredits) {
+                $isFullDayRequest = $noveltyType === EmployeeNovelty::TYPE_VACACIONES_DIA_COMPLETO
+                    || $entryMode === EmployeeNovelty::ENTRY_MODE_FULL_DAY;
+                $this->assertDailyHoursWithinScheduleCap(
+                    $employee,
+                    $dateStr,
+                    $newHours,
+                    $isFullDayRequest,
+                    null,
+                    $novelty->id
+                );
+            }
+
+            // Recalcular bolsa de vacaciones atómicamente solo si cambió el impacto o el año
+            $balance = $this->getOrInitializeBalance($employee, $periodYear, $userId, true);
+            $movement = null;
+            $impactChanged = abs($oldSignedImpact - $newSignedImpact) >= 0.01 || $oldPeriodYear !== $periodYear;
+
+            if ($impactChanged) {
+                // 1) Revertir impacto anterior en su período original
+                if (abs($oldSignedImpact) >= 0.01) {
+                    $oldBalance = $oldPeriodYear === $periodYear
+                        ? $balance
+                        : $this->getOrInitializeBalance($employee, $oldPeriodYear, $userId, true);
+
+                    $beforeRevert = round((float) $oldBalance->available_hours, 2);
+
+                    if ($oldDeducts) {
+                        $oldBalance->used_hours = max(0, round((float) $oldBalance->used_hours - $oldHours, 2));
+                        $oldBalance->available_hours = round((float) $oldBalance->assigned_hours + (float) $oldBalance->adjustment_hours - (float) $oldBalance->used_hours, 2);
+                        $oldBalance->updated_by = $userId;
+                        $oldBalance->save();
+
+                        EmployeeVacationMovement::create([
+                            'vacation_balance_id' => $oldBalance->id,
+                            'employee_id' => $employee->id,
+                            'attendance_id' => $novelty->attendance_id,
+                            'novelty_id' => $novelty->id,
+                            'movement_date' => $oldDateStr,
+                            'movement_type' => EmployeeVacationMovement::TYPE_REVERSO,
+                            'hours' => $oldHours,
+                            'balance_before' => $beforeRevert,
+                            'balance_after' => (float) $oldBalance->available_hours,
+                            'reason' => "Reverso por edición de novedad #{$novelty->id}",
+                            'notes' => null,
+                            'created_by' => $userId,
+                        ]);
+
+                        if ($novelty->attendance_id) {
+                            $oldAtt = EmployeeAttendance::find($novelty->attendance_id);
+                            if ($oldAtt) {
+                                $revertedVac = max(0, round((float) $oldAtt->vacation_hours_used - $oldHours, 2));
+                                $oldAtt->vacation_hours_used = $revertedVac;
+                                $oldAtt->status = $this->resolveStatus((float) $oldAtt->worked_hours, $revertedVac, (float) $oldAtt->expected_hours, null);
+                                $oldAtt->updated_by = $userId;
+                                $oldAtt->save();
+                            }
+                        }
+                    } elseif ($oldCredits) {
+                        if (($beforeRevert + 0.0001) < $oldHours) {
+                            throw ValidationException::withMessages([
+                                'hours' => ['No se puede reducir/revertir este crédito de vacaciones porque parte de esas horas ya fueron consumidas.'],
+                            ]);
+                        }
+                        $oldBalance->adjustment_hours = round((float) $oldBalance->adjustment_hours - $oldHours, 2);
+                        $oldBalance->available_hours = round((float) $oldBalance->assigned_hours + (float) $oldBalance->adjustment_hours - (float) $oldBalance->used_hours, 2);
+                        $oldBalance->updated_by = $userId;
+                        $oldBalance->save();
+
+                        EmployeeVacationMovement::create([
+                            'vacation_balance_id' => $oldBalance->id,
+                            'employee_id' => $employee->id,
+                            'attendance_id' => null,
+                            'novelty_id' => $novelty->id,
+                            'movement_date' => $oldDateStr,
+                            'movement_type' => EmployeeVacationMovement::TYPE_REVERSO,
+                            'hours' => -$oldHours,
+                            'balance_before' => $beforeRevert,
+                            'balance_after' => (float) $oldBalance->available_hours,
+                            'reason' => "Reverso de crédito por edición de novedad #{$novelty->id}",
+                            'notes' => null,
+                            'created_by' => $userId,
+                        ]);
+                    }
+                }
+
+                // 2) Aplicar el nuevo impacto en el período destino
+                $balance->refresh();
+                $beforeApply = round((float) $balance->available_hours, 2);
+                $reasonText = trim((string) ($data['reason'] ?? $novelty->reason));
+
+                if ($newDeducts) {
+                    if (($beforeApply + 0.0001) < $newHours) {
+                        throw ValidationException::withMessages([
+                            'hours' => [
+                                sprintf(
+                                    'Saldo insuficiente para %s. Disponible tras ajuste: %.2fh; solicitado: %.2fh.',
+                                    $employee->full_name,
+                                    $beforeApply,
+                                    $newHours
+                                ),
+                            ],
+                        ]);
+                    }
+
+                    $balance->used_hours = round((float) $balance->used_hours + $newHours, 2);
+                    $balance->available_hours = round((float) $balance->assigned_hours + (float) $balance->adjustment_hours - (float) $balance->used_hours, 2);
+                    $balance->updated_by = $userId;
+                    $balance->save();
+
+                    $movType = $noveltyType === EmployeeNovelty::TYPE_VACACIONES_DIA_COMPLETO
+                        ? EmployeeVacationMovement::TYPE_DEBITO_DIA_COMPLETO
+                        : EmployeeVacationMovement::TYPE_DEBITO_PERMISO;
+                    $rangeInfo = ($startTime && $endTime) ? (' [' . substr($startTime, 0, 5) . '–' . substr($endTime, 0, 5) . ']') : '';
+
+                    $targetAtt = EmployeeAttendance::where('employee_id', $employee->id)
+                        ->whereDate('attendance_date', $dateStr)
+                        ->first();
+
+                    $movement = EmployeeVacationMovement::create([
+                        'vacation_balance_id' => $balance->id,
+                        'employee_id' => $employee->id,
+                        'attendance_id' => $targetAtt?->id,
+                        'novelty_id' => $novelty->id,
+                        'movement_date' => $dateStr,
+                        'movement_type' => $movType,
+                        'hours' => -$newHours,
+                        'balance_before' => $beforeApply,
+                        'balance_after' => (float) $balance->available_hours,
+                        'reason' => "Edición novedad #{$novelty->id}: {$reasonText}{$rangeInfo}",
+                        'notes' => array_key_exists('notes', $data) ? $data['notes'] : $novelty->notes,
+                        'created_by' => $userId,
+                    ]);
+
+                    $novelty->vacation_movement_id = $movement->id;
+                    $novelty->attendance_id = $targetAtt?->id;
+
+                    if ($targetAtt) {
+                        $newVac = round((float) $targetAtt->vacation_hours_used + $newHours, 2);
+                        $targetAtt->vacation_hours_used = $newVac;
+                        $targetAtt->status = $this->resolveStatus((float) $targetAtt->worked_hours, $newVac, (float) $targetAtt->expected_hours, null);
+                        $targetAtt->updated_by = $userId;
+                        $targetAtt->save();
+                    }
+                } elseif ($newCredits) {
+                    $balance->adjustment_hours = round((float) $balance->adjustment_hours + $newHours, 2);
+                    $balance->available_hours = round((float) $balance->assigned_hours + (float) $balance->adjustment_hours - (float) $balance->used_hours, 2);
+                    $balance->updated_by = $userId;
+                    $balance->save();
+
+                    $movement = EmployeeVacationMovement::create([
+                        'vacation_balance_id' => $balance->id,
+                        'employee_id' => $employee->id,
+                        'attendance_id' => null,
+                        'novelty_id' => $novelty->id,
+                        'movement_date' => $dateStr,
+                        'movement_type' => EmployeeVacationMovement::TYPE_CREDITO_AJUSTE,
+                        'hours' => $newHours,
+                        'balance_before' => $beforeApply,
+                        'balance_after' => (float) $balance->available_hours,
+                        'reason' => "Edición crédito #{$novelty->id}: {$reasonText}",
+                        'notes' => array_key_exists('notes', $data) ? $data['notes'] : $novelty->notes,
+                        'created_by' => $userId,
+                    ]);
+
+                    $novelty->vacation_movement_id = $movement->id;
+                } else {
+                    $novelty->vacation_movement_id = null;
+                }
+            }
+
+            // Actualizar comprobante adjunto si se sube uno nuevo
+            if ($voucherFile) {
+                if ($novelty->voucher_path && Storage::disk('public')->exists($novelty->voucher_path)) {
+                    Storage::disk('public')->delete($novelty->voucher_path);
+                }
+                $ext = strtolower($voucherFile->getClientOriginalExtension() ?: 'bin');
+                $safeBase = Str::slug(pathinfo($voucherFile->getClientOriginalName(), PATHINFO_FILENAME)) ?: 'comprobante';
+                $folder = sprintf('employee-novelties/%04d/%02d', $date->year, $date->month);
+                $filename = sprintf('%s_%d_%s.%s', $date->format('Ymd'), $employee->id, substr($safeBase, 0, 40) . '_' . Str::random(6), $ext);
+                $novelty->voucher_path = $voucherFile->storeAs($folder, $filename, 'public');
+                $novelty->voucher_original_name = $voucherFile->getClientOriginalName();
+                $novelty->has_voucher = true;
+            } elseif (array_key_exists('has_voucher', $data)) {
+                $novelty->has_voucher = (bool) $data['has_voucher'];
+            }
+
+            if (array_key_exists('voucher_reference', $data)) {
+                $ref = trim((string) ($data['voucher_reference'] ?? ''));
+                $novelty->voucher_reference = $ref !== '' ? $ref : null;
+            }
+
+            $requiresVoucherDeadline = in_array($noveltyType, [
+                EmployeeNovelty::TYPE_ENFERMEDAD_COMPROBANTE,
+                EmployeeNovelty::TYPE_CALAMIDAD_JUSTIFICADA,
+            ], true) && empty($novelty->voucher_path);
+
+            $novelty->voucher_due_date = $requiresVoucherDeadline
+                ? $this->calculateWorkingDaysDueDate($employee->id, $date, 2)->format('Y-m-d')
+                : ($novelty->voucher_path ? $novelty->voucher_due_date : null);
+
+            $novelty->novelty_date = $dateStr;
+            $novelty->period_year = $periodYear;
+            $novelty->novelty_type = $noveltyType;
+            $novelty->entry_mode = $entryMode;
+            $novelty->start_time = $startTime;
+            $novelty->end_time = $endTime;
+            $novelty->hours = $newHours;
+            $novelty->deducts_vacation = $newDeducts;
+            if (array_key_exists('reason', $data)) {
+                $novelty->reason = trim((string) $data['reason']);
+            }
+            if (array_key_exists('notes', $data)) {
+                $nText = trim((string) ($data['notes'] ?? ''));
+                $novelty->notes = $nText !== '' ? $nText : null;
+            }
+            $novelty->updated_by = $userId;
+            $novelty->save();
+
+            $balance->refresh();
+            $novelty->load(['employee', 'creator:id,name,surname', 'attendance']);
+
+            return [
+                'novelty' => $this->serializeNovelty($novelty),
+                'balance' => $balance,
+                'movement' => $movement ? $this->serializeMovement($movement->load(['employee', 'creator:id,name,surname', 'attendance', 'novelty'])) : null,
+                'balance_warning' => $newDeducts ? $this->buildBalanceWarning($employee, $balance) : null,
+            ];
+        });
+    }
+
+    /**
+     * Convierte una novedad de enfermedad vencida (> 2 días laborables sin certificado adjunto)
+     * en descuento de vacaciones (80h) o, si no tiene saldo suficiente / por decisión administrativa,
+     * en permiso sin goce o falta injustificada.
+     */
+    public function convertOverdueMedicalNovelty(int $noveltyId, array $data, ?int $userId = null): array
+    {
+        return DB::transaction(function () use ($noveltyId, $data, $userId) {
+            $novelty = EmployeeNovelty::findOrFail($noveltyId);
+            $employee = Employee::whereNull('deleted_at')->findOrFail($novelty->employee_id);
+
+            if ($novelty->novelty_type !== EmployeeNovelty::TYPE_ENFERMEDAD_COMPROBANTE) {
+                throw ValidationException::withMessages([
+                    'novelty' => ['Solo las novedades de enfermedad sin comprobante pueden convertirse por vencimiento de plazo.'],
+                ]);
+            }
+
+            $hasFile = !empty($novelty->voucher_path) && Storage::disk('public')->exists($novelty->voucher_path);
+            if ($hasFile) {
+                throw ValidationException::withMessages([
+                    'novelty' => ['Esta novedad ya cuenta con un certificado médico adjunto; no corresponde convertirla.'],
+                ]);
+            }
+
+            $deadlineMeta = $this->computeVoucherDeadlineMeta($novelty, $data['reference_date'] ?? null, false);
+            if (!$deadlineMeta['is_voucher_overdue']) {
+                $dueStr = $deadlineMeta['voucher_due_date'] ?? 'N/A';
+                throw ValidationException::withMessages([
+                    'novelty' => ["El plazo de 2 días laborables aún no ha vencido (fecha límite: {$dueStr})."],
+                ]);
+            }
+
+            $targetMode = $data['target_mode'] ?? 'vacation'; // vacation | unpaid | absence
+            $hours = round((float) $novelty->hours, 2);
+            $periodYear = (int) $novelty->period_year;
+            $dateStr = $novelty->novelty_date?->format('Y-m-d') ?? now('America/Guayaquil')->format('Y-m-d');
+            $adminNotes = trim((string) ($data['notes'] ?? ''));
+
+            $balance = $this->getOrInitializeBalance($employee, $periodYear, $userId, true);
+            $movement = null;
+            $warning = null;
+
+            if ($targetMode === 'vacation') {
+                $before = round((float) $balance->available_hours, 2);
+                if (($before + 0.0001) < $hours) {
+                    throw ValidationException::withMessages([
+                        'target_mode' => [
+                            sprintf(
+                                '%s no tiene saldo suficiente en vacaciones (disponible: %.2fh; requerido: %.2fh). Puedes reclasificarla como Permiso sin goce o Falta injustificada.',
+                                $employee->full_name,
+                                $before,
+                                $hours
+                            ),
+                        ],
+                    ]);
+                }
+
+                $balance->used_hours = round((float) $balance->used_hours + $hours, 2);
+                $balance->available_hours = round((float) $balance->assigned_hours + (float) $balance->adjustment_hours - (float) $balance->used_hours, 2);
+                $balance->updated_by = $userId;
+                $balance->save();
+
+                $isFullDay = $novelty->entry_mode === EmployeeNovelty::ENTRY_MODE_FULL_DAY;
+                $newType = $isFullDay
+                    ? EmployeeNovelty::TYPE_VACACIONES_DIA_COMPLETO
+                    : EmployeeNovelty::TYPE_PERMISO_VACACIONES_HORAS;
+
+                $movType = $isFullDay
+                    ? EmployeeVacationMovement::TYPE_DEBITO_DIA_COMPLETO
+                    : EmployeeVacationMovement::TYPE_DEBITO_PERMISO;
+
+                $conversionReason = "Descuento por no presentar certificado médico en plazo (2 días lab.): {$novelty->reason}";
+
+                $movement = EmployeeVacationMovement::create([
+                    'vacation_balance_id' => $balance->id,
+                    'employee_id' => $employee->id,
+                    'attendance_id' => $novelty->attendance_id,
+                    'novelty_id' => $novelty->id,
+                    'movement_date' => $dateStr,
+                    'movement_type' => $movType,
+                    'hours' => -$hours,
+                    'balance_before' => $before,
+                    'balance_after' => (float) $balance->available_hours,
+                    'reason' => mb_substr($conversionReason, 0, 255),
+                    'notes' => $adminNotes ?: "Plazo vencido ({$deadlineMeta['voucher_due_date']}) sin adjuntar certificado.",
+                    'created_by' => $userId,
+                ]);
+
+                $novelty->original_novelty_type = $novelty->novelty_type;
+                $novelty->novelty_type = $newType;
+                $novelty->deducts_vacation = true;
+                $novelty->vacation_movement_id = $movement->id;
+                $novelty->converted_to_vacation_at = now('America/Guayaquil');
+
+                $tag = "Convertida a vacaciones por vencimiento de plazo de certificado ({$deadlineMeta['voucher_due_date']}).";
+                $novelty->notes = trim(implode(' | ', array_filter([$novelty->notes, $tag, $adminNotes])));
+                $novelty->updated_by = $userId;
+                $novelty->save();
+
+                $balance->refresh();
+                $warning = $this->buildBalanceWarning($employee, $balance);
+            } else {
+                $newType = $targetMode === 'absence'
+                    ? EmployeeNovelty::TYPE_FALTA_INJUSTIFICADA
+                    : EmployeeNovelty::TYPE_PERMISO_SIN_GOCE;
+                $labelTarget = $targetMode === 'absence' ? 'Falta injustificada' : 'Permiso sin goce';
+
+                $novelty->original_novelty_type = $novelty->novelty_type;
+                $novelty->novelty_type = $newType;
+                $novelty->deducts_vacation = false;
+                $novelty->converted_to_vacation_at = now('America/Guayaquil');
+
+                $tag = "Reclasificada a {$labelTarget} por no presentar certificado médico en plazo ({$deadlineMeta['voucher_due_date']}).";
+                $novelty->notes = trim(implode(' | ', array_filter([$novelty->notes, $tag, $adminNotes])));
+                $novelty->updated_by = $userId;
+                $novelty->save();
+            }
+
+            $novelty->load(['employee', 'creator:id,name,surname', 'attendance']);
+
+            return [
+                'novelty' => $this->serializeNovelty($novelty),
+                'balance' => $balance->fresh(),
+                'movement' => $movement ? $this->serializeMovement($movement->load(['employee', 'creator:id,name,surname', 'attendance', 'novelty'])) : null,
+                'balance_warning' => $warning,
+            ];
+        });
     }
 }

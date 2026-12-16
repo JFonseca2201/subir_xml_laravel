@@ -593,4 +593,176 @@ class AttendanceVacationController extends Controller
             'Content-Disposition' => 'inline; filename="' . $fileName . '"',
         ]);
     }
+
+    /**
+     * POST /api/attendance-vacations/novelties/{id}/voucher
+     * Adjunta o actualiza el comprobante (PDF/imagen) y referencia de una novedad existente.
+     */
+    public function updateNoveltyVoucher(Request $request, int $id): JsonResponse
+    {
+        try {
+            $validated = $request->validate([
+                'has_voucher' => ['nullable', 'boolean'],
+                'voucher_reference' => ['nullable', 'string', 'max:150'],
+                'voucher_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png,webp', 'max:10240'],
+                'notes' => ['nullable', 'string', 'max:1000'],
+            ]);
+
+            $result = $this->service->updateNoveltyVoucher(
+                $id,
+                $validated,
+                $request->file('voucher_file'),
+                Auth::id()
+            );
+
+            return response()->json([
+                'status' => 200,
+                'message' => 'Comprobante actualizado correctamente.',
+                'data' => $result,
+            ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'status' => 422,
+                'message' => collect($e->errors())->flatten()->first() ?? 'Error de validación.',
+                'errors' => $e->errors(),
+            ], 422);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => 500,
+                'message' => 'Error al actualizar el comprobante de la novedad',
+                'error' => $th->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * GET /api/attendance-vacations/daily-availability
+     * Devuelve horas esperadas, horas ya registradas y horas disponibles para un empleado en una fecha concreta.
+     */
+    public function dailyAvailability(Request $request): JsonResponse
+    {
+        try {
+            $validated = $request->validate([
+                'employee_id' => ['required', 'integer', 'exists:employees,id'],
+                'date' => ['required', 'date'],
+                'exclude_attendance_id' => ['nullable', 'integer'],
+                'exclude_novelty_id' => ['nullable', 'integer'],
+            ]);
+
+            $data = $this->service->getDailyAvailability(
+                (int) $validated['employee_id'],
+                (string) $validated['date'],
+                isset($validated['exclude_attendance_id']) ? (int) $validated['exclude_attendance_id'] : null,
+                isset($validated['exclude_novelty_id']) ? (int) $validated['exclude_novelty_id'] : null
+            );
+
+            return response()->json([
+                'status' => 200,
+                'data' => $data,
+            ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'status' => 422,
+                'message' => collect($e->errors())->flatten()->first() ?? 'Parámetros inválidos.',
+                'errors' => $e->errors(),
+            ], 422);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => 500,
+                'message' => 'Error al consultar la disponibilidad diaria',
+                'error' => $th->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * PUT / POST /api/attendance-vacations/novelties/{id}
+     * Edita una novedad existente y recalcula atómicamente la bolsa de vacaciones y el Kardex.
+     */
+    public function updateNovelty(Request $request, int $id): JsonResponse
+    {
+        try {
+            $validated = $request->validate([
+                'novelty_date' => ['required', 'date'],
+                'period_year' => ['nullable', 'integer', 'min:2020', 'max:2100'],
+                'novelty_type' => ['required', Rule::in(EmployeeNovelty::VALID_TYPES)],
+                'entry_mode' => ['nullable', Rule::in(EmployeeNovelty::VALID_ENTRY_MODES)],
+                'start_time' => ['nullable', 'date_format:H:i'],
+                'end_time' => ['nullable', 'date_format:H:i'],
+                'hours' => ['nullable', 'numeric', 'min:0', 'max:400'],
+                'deduct_lunch' => ['nullable', 'boolean'],
+                'has_voucher' => ['nullable', 'boolean'],
+                'voucher_reference' => ['nullable', 'string', 'max:150'],
+                'voucher_file' => ['nullable', 'file', 'mimes:pdf,jpg,jpeg,png,webp', 'max:10240'],
+                'reason' => ['required', 'string', 'max:255'],
+                'notes' => ['nullable', 'string', 'max:1000'],
+            ]);
+
+            $result = $this->service->updateNovelty(
+                $id,
+                $validated,
+                $request->file('voucher_file'),
+                Auth::id()
+            );
+
+            return response()->json([
+                'status' => 200,
+                'message' => 'Novedad actualizada y horas recalculadas correctamente.',
+                'data' => $result,
+            ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'status' => 422,
+                'message' => collect($e->errors())->flatten()->first() ?? 'Error de validación.',
+                'errors' => $e->errors(),
+            ], 422);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => 500,
+                'message' => 'Error al actualizar la novedad',
+                'error' => $th->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * POST /api/attendance-vacations/novelties/{id}/convert-overdue
+     * Convierte una novedad médica con plazo vencido (> 2 días laborables sin certificado)
+     * a descuento de vacaciones, permiso sin goce o falta injustificada.
+     */
+    public function convertOverdueNovelty(Request $request, int $id): JsonResponse
+    {
+        try {
+            $validated = $request->validate([
+                'target_mode' => ['required', Rule::in(['vacation', 'unpaid', 'absence'])],
+                'notes' => ['nullable', 'string', 'max:1000'],
+            ]);
+
+            $result = $this->service->convertOverdueMedicalNovelty($id, $validated, Auth::id());
+
+            $msg = match ($validated['target_mode']) {
+                'vacation' => sprintf('Novedad convertida a descuento de vacaciones (-%.2fh).', (float) $result['novelty']['hours']),
+                'absence' => 'Novedad reclasificada como Falta injustificada (sin descuento de vacaciones).',
+                default => 'Novedad reclasificada como Permiso sin goce (sin descuento de vacaciones).',
+            };
+
+            return response()->json([
+                'status' => 200,
+                'message' => $msg,
+                'data' => $result,
+            ]);
+        } catch (ValidationException $e) {
+            return response()->json([
+                'status' => 422,
+                'message' => collect($e->errors())->flatten()->first() ?? 'No se pudo convertir la novedad.',
+                'errors' => $e->errors(),
+            ], 422);
+        } catch (\Throwable $th) {
+            return response()->json([
+                'status' => 500,
+                'message' => 'Error al convertir la novedad médica vencida',
+                'error' => $th->getMessage(),
+            ], 500);
+        }
+    }
 }

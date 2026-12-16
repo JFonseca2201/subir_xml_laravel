@@ -180,10 +180,14 @@ Route::group(
 
         // ============= RUTAS DE CONTROL DE ASISTENCIAS, NOVEDADES Y VACACIONES ==============
         Route::get('attendance-vacations/summary', [AttendanceVacationController::class, 'summary']);
+        Route::get('attendance-vacations/daily-availability', [AttendanceVacationController::class, 'dailyAvailability']);
         Route::get('attendance-vacations/novelties', [AttendanceVacationController::class, 'indexNovelties']);
         Route::post('attendance-vacations/novelties', [AttendanceVacationController::class, 'storeNovelty']);
+        Route::match(['put', 'post'], 'attendance-vacations/novelties/{id}', [AttendanceVacationController::class, 'updateNovelty'])->whereNumber('id');
+        Route::post('attendance-vacations/novelties/{id}/convert-overdue', [AttendanceVacationController::class, 'convertOverdueNovelty'])->whereNumber('id');
         Route::delete('attendance-vacations/novelties/{id}', [AttendanceVacationController::class, 'destroyNovelty'])->whereNumber('id');
         Route::get('attendance-vacations/novelties/{id}/voucher', [AttendanceVacationController::class, 'viewNoveltyVoucher'])->whereNumber('id');
+        Route::post('attendance-vacations/novelties/{id}/voucher', [AttendanceVacationController::class, 'updateNoveltyVoucher'])->whereNumber('id');
         Route::get('attendance-vacations/attendances', [AttendanceVacationController::class, 'indexAttendances']);
         Route::post('attendance-vacations/attendances', [AttendanceVacationController::class, 'storeAttendance']);
         Route::delete('attendance-vacations/attendances/{id}', [AttendanceVacationController::class, 'destroyAttendance'])->whereNumber('id');

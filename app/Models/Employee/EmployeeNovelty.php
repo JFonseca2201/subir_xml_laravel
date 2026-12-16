@@ -57,6 +57,9 @@ class EmployeeNovelty extends Model
         'voucher_reference',
         'voucher_path',
         'voucher_original_name',
+        'voucher_due_date',
+        'converted_to_vacation_at',
+        'original_novelty_type',
         'reason',
         'notes',
         'created_by',
@@ -69,6 +72,8 @@ class EmployeeNovelty extends Model
         'hours' => 'float',
         'deducts_vacation' => 'boolean',
         'has_voucher' => 'boolean',
+        'voucher_due_date' => 'date:Y-m-d',
+        'converted_to_vacation_at' => 'datetime',
     ];
 
     public static function deductsVacationByType(string $type): bool
