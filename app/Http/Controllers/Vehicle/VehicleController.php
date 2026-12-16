@@ -13,16 +13,74 @@ use Illuminate\Validation\Rule;
 class VehicleController extends Controller
 {
     /**
-     * Get vehicle brands from config.
+     * Get vehicle brands from config merged with custom brands registered in vehicles table.
      */
     public function getVehicleBrands()
     {
-        $vehicleBrands = config('vehicle_brands');
+        $vehicleBrands = config('vehicle_brands', []);
+        $knownUpper = array_map(fn ($name) => mb_strtoupper(trim((string) $name)), $vehicleBrands);
+
+        $customBrands = Vehicle::query()
+            ->whereNotNull('brand')
+            ->where('brand', '!=', '')
+            ->distinct()
+            ->pluck('brand')
+            ->filter(function ($b) use ($vehicleBrands, $knownUpper) {
+                $str = trim((string) $b);
+                if ($str === '' || is_numeric($str)) {
+                    return false;
+                }
+                if (strtoupper($str) === 'GENÉRICO' || strtoupper($str) === 'GENERICO') {
+                    return false;
+                }
+                return !in_array(mb_strtoupper($str), $knownUpper, true);
+            })
+            ->map(fn ($b) => mb_strtoupper(trim((string) $b)))
+            ->unique()
+            ->sort()
+            ->values()
+            ->all();
+
         return response()->json([
             'status' => 200,
             'brands' => $vehicleBrands,
-            'total' => count($vehicleBrands),
+            'custom_brands' => $customBrands,
+            'total' => count($vehicleBrands) + count($customBrands),
         ]);
+    }
+
+    /**
+     * Normaliza la marca ingresada: si coincide con una marca del catálogo config('vehicle_brands')
+     * devuelve su ID; si es una marca nueva personalizada, la guarda en mayúsculas limpia.
+     */
+    private function normalizeBrandValue($brand)
+    {
+        if (is_array($brand)) {
+            $brand = $brand['value'] ?? $brand['title'] ?? '';
+        }
+
+        if ($brand === null || $brand === '') {
+            return null;
+        }
+
+        $str = trim((string) $brand);
+        if ($str === '') {
+            return null;
+        }
+
+        $vehicleBrands = config('vehicle_brands', []);
+        if (is_numeric($str) && isset($vehicleBrands[(int) $str])) {
+            return (int) $str;
+        }
+
+        $upper = mb_strtoupper($str);
+        foreach ($vehicleBrands as $id => $name) {
+            if (mb_strtoupper(trim((string) $name)) === $upper) {
+                return (int) $id;
+            }
+        }
+
+        return $upper;
     }
 
     /**
@@ -217,12 +275,14 @@ class VehicleController extends Controller
         $requestData = $request->all();
         $requestData['license_plate'] = $cleanPlate;
 
-        // Extraer valores si el frontend los envía como objetos (comportamiento de Vuetify v-select)
+        // Extraer valores si el frontend los envía como objetos (comportamiento de Vuetify v-select / v-combobox)
         foreach (['vehicle_type', 'brand', 'color'] as $field) {
             if (isset($requestData[$field]) && is_array($requestData[$field])) {
                 $requestData[$field] = $requestData[$field]['value'] ?? $requestData[$field]['title'] ?? $requestData[$field];
             }
         }
+
+        $requestData['brand'] = $this->normalizeBrandValue($requestData['brand'] ?? null);
 
         // 2. Validación Robusta
         $validator = Validator::make($requestData, [
@@ -386,12 +446,14 @@ class VehicleController extends Controller
         $requestData = $request->all();
         $requestData['license_plate'] = $cleanPlate;
 
-        // Extraer valores si el frontend los envía como objetos (comportamiento de Vuetify v-select)
+        // Extraer valores si el frontend los envía como objetos (comportamiento de Vuetify v-select / v-combobox)
         foreach (['vehicle_type', 'brand', 'color', 'usage_type'] as $field) {
             if (isset($requestData[$field]) && is_array($requestData[$field])) {
                 $requestData[$field] = $requestData[$field]['value'] ?? $requestData[$field]['title'] ?? $requestData[$field];
             }
         }
+
+        $requestData['brand'] = $this->normalizeBrandValue($requestData['brand'] ?? null);
 
         $validator = Validator::make($requestData, [
             'user_id' => 'required|exists:users,id',

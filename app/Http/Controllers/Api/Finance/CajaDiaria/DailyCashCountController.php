@@ -11,6 +11,84 @@ use Illuminate\Support\Facades\DB;
 
 class DailyCashCountController extends Controller
 {
+    private const BILL_DENOMINATIONS = ['100', '50', '20', '10', '5', '1'];
+    private const COIN_DENOMINATIONS = ['1.00', '0.50', '0.25', '0.10', '0.05', '0.01'];
+
+    /**
+     * Convierte un monto monetario a centavos enteros para evitar imprecisiones de punto flotante.
+     */
+    private function toCents($value): int
+    {
+        return (int) round(((float) ($value ?? 0)) * 100);
+    }
+
+    /**
+     * Convierte centavos enteros de vuelta a número decimal exacto a 2 decimales.
+     */
+    private function fromCents(int $cents): float
+    {
+        return round($cents / 100, 2);
+    }
+
+    /**
+     * Normaliza el desglose de billetes y monedas asegurando claves consistentes y cantidades enteras >= 0.
+     */
+    private function normalizeCashDetails(?array $details): ?array
+    {
+        if (!is_array($details)) {
+            return null;
+        }
+
+        $rawBills = is_array($details['bills'] ?? null) ? $details['bills'] : [];
+        $rawCoins = is_array($details['coins'] ?? null) ? $details['coins'] : [];
+
+        $bills = [];
+        foreach (self::BILL_DENOMINATIONS as $denom) {
+            $qty = $rawBills[$denom] ?? $rawBills[(int) $denom] ?? 0;
+            $bills[$denom] = max(0, (int) $qty);
+        }
+
+        $coins = [];
+        foreach (self::COIN_DENOMINATIONS as $denom) {
+            $floatKey = (string) ((float) $denom); // ej. '1.00' -> '1', '0.50' -> '0.5', '0.10' -> '0.1'
+            $qty = $rawCoins[$denom] ?? $rawCoins[$floatKey] ?? 0;
+            $coins[$denom] = max(0, (int) $qty);
+        }
+
+        return [
+            'bills' => $bills,
+            'coins' => $coins,
+        ];
+    }
+
+    /**
+     * Calcula el total en centavos enteros de un desglose de billetes y monedas.
+     */
+    private function calculateCashDetailsCents(?array $details): int
+    {
+        if (!is_array($details)) {
+            return 0;
+        }
+
+        $totalCents = 0;
+
+        if (isset($details['bills']) && is_array($details['bills'])) {
+            foreach ($details['bills'] as $denomination => $quantity) {
+                $qty = max(0, (int) $quantity);
+                $totalCents += $this->toCents($denomination) * $qty;
+            }
+        }
+
+        if (isset($details['coins']) && is_array($details['coins'])) {
+            foreach ($details['coins'] as $denomination => $quantity) {
+                $qty = max(0, (int) $quantity);
+                $totalCents += $this->toCents($denomination) * $qty;
+            }
+        }
+
+        return $totalCents;
+    }
+
     /**
      * Obtener el estado del día actual y el arrastre del día anterior
      */
@@ -22,7 +100,7 @@ class DailyCashCountController extends Controller
         // 1. Buscamos si ya se registró el conteo de esta fecha
         $currentCount = DailyCashCount::where('count_date', $date)->first();
 
-        // 2. Buscamos el conteo inmediatamente anterior para heredar los saldos iniciales
+        // 2. Buscamos el conteo inmediatamente anterior para heredar los saldos iniciales (arrastre real)
         $previousCount = DailyCashCount::where('count_date', '<', $date)
             ->orderBy('count_date', 'desc')
             ->first();
@@ -48,74 +126,83 @@ class DailyCashCountController extends Controller
             ?: Account::where('name', 'like', '%guayaquil%')->first()
             ?: Account::where('bank_name', 'like', '%guayaquil%')->first();
 
-        $saldoCajaChica = $acc1 ? (float)($acc1->fresh()->saldo_actual ?? $acc1->current_balance) : 0.00;
-        $saldoPichincha = $acc2 ? (float)($acc2->fresh()->saldo_actual ?? $acc2->current_balance) : 0.00;
-        $saldoGuayaquil = $acc3 ? (float)($acc3->fresh()->saldo_actual ?? $acc3->current_balance) : 0.00;
+        $sysCashCents = $this->toCents($acc1 ? ($acc1->fresh()->saldo_actual ?? $acc1->current_balance) : 0);
+        $sysPichCents = $this->toCents($acc2 ? ($acc2->fresh()->saldo_actual ?? $acc2->current_balance) : 0);
+        $sysGuayCents = $this->toCents($acc3 ? ($acc3->fresh()->saldo_actual ?? $acc3->current_balance) : 0);
+        $sysTotalCents = $sysCashCents + $sysPichCents + $sysGuayCents;
 
-        $initCash = $previousCount ? (float)$previousCount->cash_total : 0.0;
-        $initPich = $previousCount ? (float)$previousCount->pichincha_total : 0.0;
-        $initGuay = $previousCount ? (float)$previousCount->guayaquil_total : 0.0;
+        // Arrastre real del cierre anterior (en centavos enteros, respetando centavos contados)
+        $prevCashDetails = $previousCount ? $this->normalizeCashDetails($previousCount->cash_details) : null;
+        $initCashCents = $previousCount ? $this->toCents($previousCount->cash_total) : 0;
+        if ($previousCount && $prevCashDetails !== null) {
+            $detailsCents = $this->calculateCashDetailsCents($prevCashDetails);
+            // Si el desglose tiene monedas/billetes reales y existió deriva flotante de centavo en cash_total, prevalece el conteo físico real
+            if ($detailsCents > 0 && $initCashCents === 0) {
+                $initCashCents = $detailsCents;
+            }
+        }
+        $initPichCents = $previousCount ? $this->toCents($previousCount->pichincha_total) : 0;
+        $initGuayCents = $previousCount ? $this->toCents($previousCount->guayaquil_total) : 0;
+        $initTotalCents = $initCashCents + $initPichCents + $initGuayCents;
 
-        // Calcular flujos del día específico (Ingresos y Egresos) registrados en el sistema
+        // Calcular flujos del día específico (Ingresos y Egresos) registrados en el sistema en centavos
         $acc1Id = $acc1 ? $acc1->id : 1;
         $acc2Id = $acc2 ? $acc2->id : 2;
         $acc3Id = $acc3 ? $acc3->id : 3;
 
-        $cashIn = (float)DB::table('financial_movements')->where('account_id', $acc1Id)->where('type', 'income')->whereDate('entry_date', $date)->sum('amount');
-        $cashOut = (float)DB::table('financial_movements')->where('account_id', $acc1Id)->where('type', 'expense')->whereDate('entry_date', $date)->sum('amount');
+        $cashInCents = $this->toCents(DB::table('financial_movements')->where('account_id', $acc1Id)->where('type', 'income')->whereDate('entry_date', $date)->sum('amount'));
+        $cashOutCents = $this->toCents(DB::table('financial_movements')->where('account_id', $acc1Id)->where('type', 'expense')->whereDate('entry_date', $date)->sum('amount'));
 
-        $pichIn = (float)DB::table('financial_movements')->where('account_id', $acc2Id)->where('type', 'income')->whereDate('entry_date', $date)->sum('amount');
-        $pichOut = (float)DB::table('financial_movements')->where('account_id', $acc2Id)->where('type', 'expense')->whereDate('entry_date', $date)->sum('amount');
+        $pichInCents = $this->toCents(DB::table('financial_movements')->where('account_id', $acc2Id)->where('type', 'income')->whereDate('entry_date', $date)->sum('amount'));
+        $pichOutCents = $this->toCents(DB::table('financial_movements')->where('account_id', $acc2Id)->where('type', 'expense')->whereDate('entry_date', $date)->sum('amount'));
 
-        $guayIn = (float)DB::table('financial_movements')->where('account_id', $acc3Id)->where('type', 'income')->whereDate('entry_date', $date)->sum('amount');
-        $guayOut = (float)DB::table('financial_movements')->where('account_id', $acc3Id)->where('type', 'expense')->whereDate('entry_date', $date)->sum('amount');
+        $guayInCents = $this->toCents(DB::table('financial_movements')->where('account_id', $acc3Id)->where('type', 'income')->whereDate('entry_date', $date)->sum('amount'));
+        $guayOutCents = $this->toCents(DB::table('financial_movements')->where('account_id', $acc3Id)->where('type', 'expense')->whereDate('entry_date', $date)->sum('amount'));
 
         // Función para calcular transferencias del día contemplando transfer_date y created_at
-        $calcTrans = function($accountId, $isFrom) use ($date) {
+        $calcTransCents = function ($accountId, $isFrom) use ($date): int {
             $col = $isFrom ? 'from_account_id' : 'to_account_id';
-            return (float)DB::table('internal_transfers')
+            $sum = DB::table('internal_transfers')
                 ->where($col, $accountId)
-                ->where(function($q) use ($date) {
+                ->where(function ($q) use ($date) {
                     $q->whereDate('transfer_date', $date)
-                      ->orWhere(function($sub) use ($date) {
-                          $sub->whereNull('transfer_date')->whereDate('created_at', $date);
-                      });
+                        ->orWhere(function ($sub) use ($date) {
+                            $sub->whereNull('transfer_date')->whereDate('created_at', $date);
+                        });
                 })->sum('amount');
+
+            return $this->toCents($sum);
         };
 
-        $transOut1 = $calcTrans($acc1Id, true);
-        $transIn1  = $calcTrans($acc1Id, false);
+        $totCashInCents = $cashInCents + $calcTransCents($acc1Id, false);
+        $totCashOutCents = $cashOutCents + $calcTransCents($acc1Id, true);
 
-        $transOut2 = $calcTrans($acc2Id, true);
-        $transIn2  = $calcTrans($acc2Id, false);
+        $totPichInCents = $pichInCents + $calcTransCents($acc2Id, false);
+        $totPichOutCents = $pichOutCents + $calcTransCents($acc2Id, true);
 
-        $transOut3 = $calcTrans($acc3Id, true);
-        $transIn3  = $calcTrans($acc3Id, false);
+        $totGuayInCents = $guayInCents + $calcTransCents($acc3Id, false);
+        $totGuayOutCents = $guayOutCents + $calcTransCents($acc3Id, true);
 
-        $totCashIn = $cashIn + $transIn1;
-        $totCashOut = $cashOut + $transOut1;
+        // Saldos Teóricos esperados al cierre de esa fecha = Saldo Inicial + Ingresos - Egresos (en centavos exactos)
+        $expCashCents = $initCashCents + $totCashInCents - $totCashOutCents;
+        $expPichCents = $initPichCents + $totPichInCents - $totPichOutCents;
+        $expGuayCents = $initGuayCents + $totGuayInCents - $totGuayOutCents;
+        $expTotalCents = $expCashCents + $expPichCents + $expGuayCents;
 
-        $totPichIn = $pichIn + $transIn2;
-        $totPichOut = $pichOut + $transOut2;
-
-        $totGuayIn = $guayIn + $transIn3;
-        $totGuayOut = $guayOut + $transOut3;
-
-        // Saldos Teóricos esperados al cierre de esa fecha = Saldo Inicial + Ingresos - Egresos
-        $expCash = round($initCash + $totCashIn - $totCashOut, 2);
-        $expPich = round($initPich + $totPichIn - $totPichOut, 2);
-        $expGuay = round($initGuay + $totGuayIn - $totGuayOut, 2);
-        $expTotal = round($expCash + $expPich + $expGuay, 2);
+        // Normalizar cash_details del registro actual si existe
+        if ($currentCount && $currentCount->cash_details) {
+            $currentCount->cash_details = $this->normalizeCashDetails($currentCount->cash_details);
+        }
 
         // Traer todas las cuentas activas para sincronización completa
-        $allAccounts = Account::where('is_active', true)->get()->map(function($acc) {
+        $allAccounts = Account::where('is_active', true)->get()->map(function ($acc) {
             return [
                 'id' => $acc->id,
                 'code' => $acc->code,
                 'name' => $acc->name,
                 'type' => $acc->type,
                 'bank_name' => $acc->bank_name,
-                'saldo_actual' => (float)($acc->fresh()->saldo_actual ?? $acc->current_balance ?? 0),
+                'saldo_actual' => $this->fromCents($this->toCents($acc->fresh()->saldo_actual ?? $acc->current_balance ?? 0)),
             ];
         });
 
@@ -123,57 +210,70 @@ class DailyCashCountController extends Controller
             'success' => true,
             'date_formatted' => ucfirst($carbonDate->locale('es')->isoFormat('dddd DD [de] MMMM YYYY')),
             'already_counted' => !is_null($currentCount),
-            'is_sealed' => $currentCount ? (bool)$currentCount->is_sealed : false,
+            'is_sealed' => $currentCount ? (bool) $currentCount->is_sealed : false,
             'current_data' => $currentCount,
             'initial_balances' => $previousCount ? [
-                'cash' => $previousCount->cash_total,
-                'pichincha' => $previousCount->pichincha_total,
-                'guayaquil' => $previousCount->guayaquil_total,
-                'total' => $previousCount->grand_total,
+                'cash' => $this->fromCents($initCashCents),
+                'pichincha' => $this->fromCents($initPichCents),
+                'guayaquil' => $this->fromCents($initGuayCents),
+                'total' => $this->fromCents($initTotalCents),
                 'origin_date' => $previousCount->count_date ? $previousCount->count_date->format('Y-m-d') : null,
-                'cash_details' => $previousCount->cash_details
+                'cash_details' => $prevCashDetails,
             ] : [
-                'cash' => 0,
-                'pichincha' => 0,
-                'guayaquil' => 0,
-                'total' => 0,
+                'cash' => 0.00,
+                'pichincha' => 0.00,
+                'guayaquil' => 0.00,
+                'total' => 0.00,
                 'origin_date' => null,
-                'cash_details' => null
+                'cash_details' => null,
             ],
             'daily_movements' => [
-                'cash' => ['income' => $totCashIn, 'expense' => $totCashOut, 'net' => $totCashIn - $totCashOut],
-                'pichincha' => ['income' => $totPichIn, 'expense' => $totPichOut, 'net' => $totPichIn - $totPichOut],
-                'guayaquil' => ['income' => $totGuayIn, 'expense' => $totGuayOut, 'net' => $totGuayIn - $totGuayOut],
+                'cash' => [
+                    'income' => $this->fromCents($totCashInCents),
+                    'expense' => $this->fromCents($totCashOutCents),
+                    'net' => $this->fromCents($totCashInCents - $totCashOutCents),
+                ],
+                'pichincha' => [
+                    'income' => $this->fromCents($totPichInCents),
+                    'expense' => $this->fromCents($totPichOutCents),
+                    'net' => $this->fromCents($totPichInCents - $totPichOutCents),
+                ],
+                'guayaquil' => [
+                    'income' => $this->fromCents($totGuayInCents),
+                    'expense' => $this->fromCents($totGuayOutCents),
+                    'net' => $this->fromCents($totGuayInCents - $totGuayOutCents),
+                ],
             ],
             'expected_balances' => [
-                'cash' => $expCash,
-                'pichincha' => $expPich,
-                'guayaquil' => $expGuay,
-                'total' => $expTotal,
+                'cash' => $this->fromCents($expCashCents),
+                'pichincha' => $this->fromCents($expPichCents),
+                'guayaquil' => $this->fromCents($expGuayCents),
+                'total' => $this->fromCents($expTotalCents),
             ],
             'latest_overall_count' => $latestOverallCount ? [
                 'id' => $latestOverallCount->id,
                 'count_date' => $latestOverallCount->count_date ? $latestOverallCount->count_date->format('Y-m-d') : null,
                 'date_formatted' => $latestOverallCount->count_date ? ucfirst($latestOverallCount->count_date->locale('es')->isoFormat('dddd DD [de] MMMM YYYY')) : null,
-                'cash_total' => (float)$latestOverallCount->cash_total,
-                'pichincha_total' => (float)$latestOverallCount->pichincha_total,
-                'guayaquil_total' => (float)$latestOverallCount->guayaquil_total,
-                'grand_total' => (float)$latestOverallCount->grand_total,
-                'is_sealed' => (bool)$latestOverallCount->is_sealed,
+                'cash_total' => $this->fromCents($this->toCents($latestOverallCount->cash_total)),
+                'pichincha_total' => $this->fromCents($this->toCents($latestOverallCount->pichincha_total)),
+                'guayaquil_total' => $this->fromCents($this->toCents($latestOverallCount->guayaquil_total)),
+                'grand_total' => $this->fromCents($this->toCents($latestOverallCount->grand_total)),
+                'is_sealed' => (bool) $latestOverallCount->is_sealed,
                 'observations' => $latestOverallCount->observations,
                 'user_name' => $latestOverallCount->user ? $latestOverallCount->user->name : 'N/A',
                 'created_at' => $latestOverallCount->created_at ? $latestOverallCount->created_at->format('d/m/Y H:i') : null,
             ] : null,
             'system_balances' => [
-                'cash' => (float)$saldoCajaChica,
-                'pichincha' => (float)$saldoPichincha,
-                'guayaquil' => (float)$saldoGuayaquil,
+                'cash' => $this->fromCents($sysCashCents),
+                'pichincha' => $this->fromCents($sysPichCents),
+                'guayaquil' => $this->fromCents($sysGuayCents),
+                'total' => $this->fromCents($sysTotalCents),
             ],
             'accounts' => $allAccounts,
         ])
-        ->header('Cache-Control', 'no-cache, no-store, must-revalidate')
-        ->header('Pragma', 'no-cache')
-        ->header('Expires', '0');
+            ->header('Cache-Control', 'no-cache, no-store, must-revalidate')
+            ->header('Pragma', 'no-cache')
+            ->header('Expires', '0');
     }
 
     /**
@@ -185,12 +285,12 @@ class DailyCashCountController extends Controller
 
         if ($request->filled('search')) {
             $search = $request->search;
-            $query->where(function($q) use ($search) {
+            $query->where(function ($q) use ($search) {
                 $q->where('count_date', 'like', "%{$search}%")
-                  ->orWhere('observations', 'like', "%{$search}%")
-                  ->orWhereHas('user', function($u) use ($search) {
-                      $u->where('name', 'like', "%{$search}%");
-                  });
+                    ->orWhere('observations', 'like', "%{$search}%")
+                    ->orWhereHas('user', function ($u) use ($search) {
+                        $u->where('name', 'like', "%{$search}%");
+                    });
             });
         }
 
@@ -209,17 +309,20 @@ class DailyCashCountController extends Controller
             $rawDate = $item->count_date ? (is_string($item->count_date) ? substr($item->count_date, 0, 10) : $item->count_date->format('Y-m-d')) : null;
             $item->raw_date = $rawDate;
             $item->date_formatted = $rawDate ? Carbon::parse($rawDate)->format('d/m/Y') : '';
+            if ($item->cash_details) {
+                $item->cash_details = $this->normalizeCashDetails($item->cash_details);
+            }
             return $item;
         });
 
         return response()->json([
             'success' => true,
-            'data' => $counts
+            'data' => $counts,
         ]);
     }
 
     /**
-     * Guardar o actualizar el arqueo del día
+     * Guardar o actualizar el arqueo del día con precisión exacta a centavos enteros
      */
     public function store(Request $request)
     {
@@ -227,7 +330,7 @@ class DailyCashCountController extends Controller
             'count_date'      => 'required|date',
             'pichincha_total' => 'required|numeric|min:0',
             'guayaquil_total' => 'required|numeric|min:0',
-            'cash_details'    => 'required|array', // El desglose de billetes de la interfaz
+            'cash_details'    => 'required|array',
             'observations'    => 'nullable|string',
         ]);
 
@@ -235,38 +338,25 @@ class DailyCashCountController extends Controller
         if ($existingCount && $existingCount->is_sealed) {
             return response()->json([
                 'success' => false,
-                'message' => 'El día ya está sellado y no puede ser modificado.'
+                'message' => 'El día ya está sellado y no puede ser modificado.',
             ], 422);
         }
 
-        // Estructura esperada del desglose de efectivo desde Vue 3:
-        // bills: { '100': 2, '20': 5, ... }, coins: { '1': 4, '0.50': 10, ... }
-        $details = $request->cash_details;
+        // Normalizamos y calculamos el total de efectivo estrictamente en centavos enteros
+        $normalizedDetails = $this->normalizeCashDetails($request->cash_details);
+        $cashCents = $this->calculateCashDetailsCents($normalizedDetails);
+        $pichCents = $this->toCents($request->pichincha_total);
+        $guayCents = $this->toCents($request->guayaquil_total);
+        $grandCents = $cashCents + $pichCents + $guayCents;
 
-        // Calculamos el total de efectivo de forma matemática estricta en el backend
-        $cashTotal = 0;
-        if (isset($details['bills'])) {
-            foreach ($details['bills'] as $denomination => $quantity) {
-                $cashTotal += ((float)$denomination * (int)$quantity);
-            }
-        }
-        if (isset($details['coins'])) {
-            foreach ($details['coins'] as $denomination => $quantity) {
-                $cashTotal += ((float)$denomination * (int)$quantity);
-            }
-        }
-
-        $grandTotal = $cashTotal + $request->pichincha_total + $request->guayaquil_total;
-
-        // Guardamos usando updateOrCreate por si necesitan corregir un error el mismo día
         $count = DailyCashCount::updateOrCreate(
             ['count_date' => $request->count_date],
             [
-                'cash_total'      => $cashTotal,
-                'pichincha_total' => $request->pichincha_total,
-                'guayaquil_total' => $request->guayaquil_total,
-                'grand_total'     => $grandTotal,
-                'cash_details'    => $details,
+                'cash_total'      => $this->fromCents($cashCents),
+                'pichincha_total' => $this->fromCents($pichCents),
+                'guayaquil_total' => $this->fromCents($guayCents),
+                'grand_total'     => $this->fromCents($grandCents),
+                'cash_details'    => $normalizedDetails,
                 'observations'    => $request->observations,
                 'user_id'         => auth('api')->id() ?? auth()->id() ?? $request->user_id ?? \App\Models\User::first()?->id ?? 1,
             ]
@@ -275,7 +365,7 @@ class DailyCashCountController extends Controller
         return response()->json([
             'success' => true,
             'message' => 'Cuadrante de caja diario guardado con éxito!.',
-            'data' => $count
+            'data' => $count,
         ]);
     }
 
@@ -293,14 +383,14 @@ class DailyCashCountController extends Controller
         if (!$count) {
             return response()->json([
                 'success' => false,
-                'message' => 'No se puede sellar el día porque no existe un arqueo guardado.'
+                'message' => 'No se puede sellar el día porque no existe un arqueo guardado.',
             ], 404);
         }
 
         if ($count->is_sealed) {
             return response()->json([
                 'success' => false,
-                'message' => 'El día ya se encuentra sellado.'
+                'message' => 'El día ya se encuentra sellado.',
             ], 422);
         }
 
@@ -308,7 +398,7 @@ class DailyCashCountController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'Día sellado correctamente. Ya no se permiten modificaciones.'
+            'message' => 'Día sellado correctamente. Ya no se permiten modificaciones.',
         ]);
     }
 }
