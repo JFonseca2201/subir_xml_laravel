@@ -384,6 +384,7 @@ class VehicleController extends Controller
         // 2. Buscar cualquier vehículo comodín general
         $defaultVehicle = Vehicle::where(function ($q) {
             $q->where('license_plate', 'SIN-PLACA')
+                ->orWhere('license_plate', 'SINPLACA')
                 ->orWhere('license_plate', 'S/P')
                 ->orWhere('model', 'like', '%SERVICIO GENERAL%');
         })
