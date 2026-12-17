@@ -193,8 +193,8 @@ class SaleCreationService
             }
         }
 
-        // 2. Validar stock antes de procesar la venta (solo si no es cotización y es producto físico)
-        if ($request->document_type !== 'quote' && !$isDraft) {
+        // 2. Validar stock estricto antes de procesar la venta o borrador (aplica a todo producto físico excepto cotizaciones)
+        if ($request->document_type !== 'quote') {
             $requestedQuantities = [];
             foreach ($request->items as $item) {
                 if (isset($item['product_id']) && $item['product_id']) {
@@ -205,15 +205,28 @@ class SaleCreationService
 
             foreach ($requestedQuantities as $productId => $totalQty) {
                 $product = ModelsProduct::find($productId);
-                if ($product && (int) $product->item_type === 1 && $product->stock < $totalQty) {
-                    return [
-                        'status' => 400,
-                        'data' => [
-                            'success' => false,
-                            'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$product->stock}, Solicitado: {$totalQty}",
-                            'error' => 'stock_insufficient'
-                        ]
-                    ];
+                if ($product && (int) $product->item_type === 1) {
+                    $availableStock = (float) ($product->stock ?? 0);
+                    if ($availableStock <= 0) {
+                        return [
+                            'status' => 422,
+                            'data' => [
+                                'success' => false,
+                                'message' => "El producto «{$product->description}» tiene stock 0 (agotado) y no puede incluirse en la venta ni en borrador.",
+                                'error' => 'stock_insufficient'
+                            ]
+                        ];
+                    }
+                    if ($availableStock < $totalQty) {
+                        return [
+                            'status' => 422,
+                            'data' => [
+                                'success' => false,
+                                'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$availableStock}, Solicitado: {$totalQty}",
+                                'error' => 'stock_insufficient'
+                            ]
+                        ];
+                    }
                 }
             }
         }
@@ -275,7 +288,12 @@ class SaleCreationService
 
         // 4. Iniciamos la transacción para asegurar consistencia atómica
         $sale = DB::transaction(function () use ($request, $linkedWorkOrder, $paymentMethod, $isDraft, $userId) {
-            if ($request->document_type === 'quote') {
+            if ($isDraft) {
+                // Los borradores jamás consumen secuencial oficial de factura/nota de venta
+                do {
+                    $documentNumber = 'BORR-' . now()->format('YmdHis') . '-' . strtoupper(substr(bin2hex(random_bytes(2)), 0, 4));
+                } while (Sale::where('document_number', $documentNumber)->exists());
+            } elseif ($request->document_type === 'quote') {
                 $documentNumber = SequenceService::consumeQuoteNumber($request->document_number);
             } else {
                 $documentNumber = SequenceService::consumeNumber($request->document_type, $request->document_number);
@@ -323,12 +341,16 @@ class SaleCreationService
                     'total'       => $base,
                 ]);
 
-                // Deducir stock de forma atómica y segura con bloqueo pesimista solo si no es cotización y es producto físico
+                // Deducir stock de forma atómica y segura con bloqueo pesimista solo si no es cotización ni borrador
                 if ($request->document_type !== 'quote' && !$isDraft && isset($item['product_id']) && $item['product_id']) {
                     $product = ModelsProduct::where('id', $item['product_id'])->lockForUpdate()->first();
                     if ($product && (int) $product->item_type === 1) {
-                        if ($product->stock < $qty) {
-                            throw new \Exception("Stock insuficiente durante el procesamiento para el producto: {$product->description}. Disponible: {$product->stock}, Solicitado: {$qty}");
+                        if ((float) ($product->stock ?? 0) <= 0 || (float) $product->stock < $qty) {
+                            throw new \Illuminate\Http\Exceptions\HttpResponseException(response()->json([
+                                'success' => false,
+                                'message' => "Stock insuficiente durante el procesamiento para el producto: {$product->description}. Disponible: {$product->stock}, Solicitado: {$qty}",
+                                'error' => 'stock_insufficient',
+                            ], 422));
                         }
                         $product->decrement('stock', $qty);
                     }
@@ -365,8 +387,8 @@ class SaleCreationService
             return $sale;
         });
 
-        // ── Despachar job de Facturación Electrónica SRI ─────────────
-        if ($sale->document_type === 'invoice' && $sale->status !== 'draft') {
+        // ── Despachar job de Facturación Electrónica SRI (JAMÁS en borradores) ──
+        if (!$isDraft && $sale->document_type === 'invoice' && $sale->status !== 'draft' && $sale->status !== 'canceled') {
             try {
                 ProcessElectronicInvoice::dispatch($sale->id);
                 Log::info("[SRI] Job despachado para venta #{$sale->id}");
@@ -375,8 +397,8 @@ class SaleCreationService
             }
         }
 
-        // 📬 Envío automático de email con comprobante PDF
-        if ($sale->document_type !== 'quote' && $sale->status !== 'draft') {
+        // 📬 Envío automático de email con comprobante PDF (JAMÁS en borradores)
+        if (!$isDraft && $sale->document_type !== 'quote' && $sale->status !== 'draft' && $sale->status !== 'canceled') {
             try {
                 $sale->load(['client', 'vehicle', 'user', 'details.product', 'technicians', 'financeRecord.paymentDistributions.account']);
 
@@ -410,7 +432,9 @@ class SaleCreationService
             }
         }
 
-        $this->reminderService->syncReplacementReminders($sale);
+        if (!$isDraft && $sale->status !== 'draft') {
+            $this->reminderService->syncReplacementReminders($sale);
+        }
 
         // Guardar comprobantes adjuntos si fueron enviados en el request
         if ($request->hasFile('receipts')) {

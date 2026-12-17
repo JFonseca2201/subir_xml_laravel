@@ -32,16 +32,35 @@ class SaleDispatchService
             $linkedWorkOrder = WorkOrderSaleSync::assertReadyForInvoicing((int) $request->work_order_id);
         }
 
-        // Validar stock antes de procesar el despacho
+        // Validar stock acumulado antes de procesar el despacho
+        $requestedQuantities = [];
         foreach ($request->items as $item) {
-            if (isset($item['product_id']) && $item['product_id']) {
-                $product = ModelsProduct::find($item['product_id']);
-                if ($product && $product->item_type == 1 && $product->stock < $item['quantity']) {
+            if (!empty($item['product_id'])) {
+                $pid = (int) $item['product_id'];
+                $requestedQuantities[$pid] = ($requestedQuantities[$pid] ?? 0) + (float) ($item['quantity'] ?? 1);
+            }
+        }
+
+        foreach ($requestedQuantities as $productId => $totalQty) {
+            $product = ModelsProduct::find($productId);
+            if ($product && (int) $product->item_type === 1) {
+                $availableStock = (float) ($product->stock ?? 0);
+                if ($availableStock <= 0) {
                     return [
-                        'status' => 400,
+                        'status' => 422,
                         'data' => [
                             'success' => false,
-                            'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$product->stock}, Solicitado: {$item['quantity']}",
+                            'message' => "El producto «{$product->description}» tiene stock 0 (agotado) y no puede despacharse.",
+                            'error' => 'stock_insufficient'
+                        ]
+                    ];
+                }
+                if ($availableStock < $totalQty) {
+                    return [
+                        'status' => 422,
+                        'data' => [
+                            'success' => false,
+                            'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$availableStock}, Solicitado: {$totalQty}",
                             'error' => 'stock_insufficient'
                         ]
                     ];
@@ -243,7 +262,7 @@ class SaleDispatchService
                 if ($detail->product_id) {
                     $product = ModelsProduct::where('id', $detail->product_id)->lockForUpdate()->first();
                     if ($product && (int) $product->item_type === 1) {
-                        if ($product->stock < $detail->quantity) {
+                        if ((float) ($product->stock ?? 0) <= 0 || (float) $product->stock < (float) $detail->quantity) {
                             throw new \Exception("Stock insuficiente para convertir la cotización para el producto '{$product->description}'. Disponible: {$product->stock}, Solicitado: {$detail->quantity}");
                         }
                         $product->decrement('stock', $detail->quantity);

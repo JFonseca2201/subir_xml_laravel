@@ -40,6 +40,14 @@ class ElectronicInvoiceService
      */
     public function procesar(Sale $sale): void
     {
+        if ($sale->document_type !== 'invoice') {
+            throw new Exception("El documento #{$sale->document_number} no es una factura electrónica.");
+        }
+
+        if (in_array($sale->status, ['draft', 'canceled'], true)) {
+            throw new Exception("No se puede emitir al SRI un comprobante en estado '{$sale->status}'.");
+        }
+
         // Cargar relaciones necesarias
         $sale->load(['details.product', 'client', 'vehicle', 'user']);
 

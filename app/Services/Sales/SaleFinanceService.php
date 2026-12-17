@@ -369,6 +369,16 @@ class SaleFinanceService
      */
     public function registerPayment(Sale $sale, array $requestData, int $userId): array
     {
+        if (in_array($sale->status, ['draft', 'canceled'], true)) {
+            return [
+                'status' => 422,
+                'data' => [
+                    'success' => false,
+                    'message' => 'No se puede registrar un pago sobre un borrador o una venta anulada.'
+                ]
+            ];
+        }
+
         if ($sale->payment_status === 'paid') {
             return [
                 'status' => 400,

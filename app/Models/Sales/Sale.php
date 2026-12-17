@@ -27,6 +27,7 @@ class Sale extends Model
         'subtotal',
         'tax_amount',
         'total',
+        'status',
         'payment_status',
         'is_credited',
         'payment_method',
@@ -65,6 +66,7 @@ class Sale extends Model
     public function scopePendientesSRI($query)
     {
         return $query->where('document_type', 'invoice')
+            ->whereNotIn('status', ['draft', 'canceled'])
             ->whereIn('sri_status', ['CREADA', 'ENVIADA', 'DEVUELTA']);
     }
 

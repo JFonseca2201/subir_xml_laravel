@@ -51,6 +51,12 @@ class ProcessElectronicInvoice implements ShouldQueue
             return;
         }
 
+        // Bloqueo estricto: jamás enviar al SRI borradores, anuladas o documentos que no sean factura
+        if ($sale->document_type !== 'invoice' || in_array($sale->status, ['draft', 'canceled'], true)) {
+            Log::warning("[SRI Job] Venta #{$this->saleId} bloqueada para emisión SRI (document_type={$sale->document_type}, status={$sale->status}).");
+            return;
+        }
+
         // Evitar reprocesar facturas ya autorizadas
         if ($sale->sri_status === 'AUTORIZADA') {
             Log::info("[SRI Job] Venta #{$this->saleId} ya está AUTORIZADA. Se omite.");

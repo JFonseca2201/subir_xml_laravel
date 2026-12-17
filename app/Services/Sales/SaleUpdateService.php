@@ -39,8 +39,8 @@ class SaleUpdateService
             ];
         }
 
-        // Regla SRI: Las facturas electrónicas ya creadas no pueden ser modificadas bajo ningún estado
-        if ($sale->document_type === 'invoice') {
+        // Regla SRI: Las facturas electrónicas ya emitidas (no borradores) no pueden ser modificadas
+        if ($sale->document_type === 'invoice' && ($sale->status !== 'draft' || !empty($sale->sri_access_key) || !empty($sale->sri_status))) {
             return [
                 'status' => 422,
                 'data' => [
@@ -70,7 +70,7 @@ class SaleUpdateService
             $newType = $request->document_type;
             $currentType = $sale->document_type;
 
-            if ($currentType === 'invoice') {
+            if ($currentType === 'invoice' && $sale->status !== 'draft') {
                 return [
                     'status' => 400,
                     'data' => [
@@ -270,32 +270,59 @@ class SaleUpdateService
             }
         }
 
-        // Validar stock si se convierte a venta o si ya es venta
-        if ($isNowSale || ($sale->document_type !== 'quote' && !$isDraft)) {
-            if ($request->has('items')) {
-                foreach ($request->items as $item) {
-                    if (isset($item['product_id']) && $item['product_id']) {
-                        $product = ModelsProduct::find($item['product_id']);
-                        if ($product && $product->item_type == 1) { // Solo si es Producto Físico
-                            $quantityNeeded = $item['quantity'];
-                            if (!$wasQuote && !$wasDraft && isset($item['id'])) {
-                                $oldDetail = $sale->details->firstWhere('id', $item['id']);
-                                if ($oldDetail && $oldDetail->product_id == $item['product_id']) {
-                                    $quantityNeeded -= $oldDetail->quantity;
-                                }
-                            }
+        // Validar stock estricto (incluyendo borradores y finalización de borradores, sumando ítems repetidos)
+        if ($docType !== 'quote') {
+            $itemsToCheck = $request->has('items') ? $request->items : $sale->details->map(fn ($d) => [
+                'id' => $d->id,
+                'product_id' => $d->product_id,
+                'quantity' => $d->quantity,
+            ])->toArray();
 
-                            if ($quantityNeeded > 0 && $product->stock < $quantityNeeded) {
-                                return [
-                                    'status' => 400,
-                                    'data' => [
-                                        'success' => false,
-                                        'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$product->stock}, Solicitado adicional: {$quantityNeeded}",
-                                        'error' => 'stock_insufficient'
-                                    ]
-                                ];
-                            }
-                        }
+            $requestedByProduct = [];
+            foreach ($itemsToCheck as $item) {
+                if (!empty($item['product_id'])) {
+                    $pid = (int) $item['product_id'];
+                    $requestedByProduct[$pid] = ($requestedByProduct[$pid] ?? 0) + (float) ($item['quantity'] ?? 1);
+                }
+            }
+
+            $alreadyDeductedByProduct = [];
+            if (!$wasQuote && !$wasDraft) {
+                foreach ($sale->details as $oldDetail) {
+                    if ($oldDetail->product_id) {
+                        $pid = (int) $oldDetail->product_id;
+                        $alreadyDeductedByProduct[$pid] = ($alreadyDeductedByProduct[$pid] ?? 0) + (float) $oldDetail->quantity;
+                    }
+                }
+            }
+
+            foreach ($requestedByProduct as $productId => $totalRequested) {
+                $product = ModelsProduct::find($productId);
+                if ($product && (int) $product->item_type === 1) {
+                    $availableStock = (float) ($product->stock ?? 0);
+                    $alreadyDeducted = $alreadyDeductedByProduct[$productId] ?? 0.0;
+                    $quantityNeeded = $totalRequested - $alreadyDeducted;
+
+                    if ($alreadyDeducted <= 0 && $availableStock <= 0) {
+                        return [
+                            'status' => 422,
+                            'data' => [
+                                'success' => false,
+                                'message' => "El producto «{$product->description}» tiene stock 0 (agotado) y no puede incluirse en la venta ni en borrador.",
+                                'error' => 'stock_insufficient'
+                            ]
+                        ];
+                    }
+
+                    if ($quantityNeeded > 0 && $availableStock < $quantityNeeded) {
+                        return [
+                            'status' => 422,
+                            'data' => [
+                                'success' => false,
+                                'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$availableStock}, Requerido adicional: {$quantityNeeded}",
+                                'error' => 'stock_insufficient'
+                            ]
+                        ];
                     }
                 }
             }
@@ -370,7 +397,7 @@ class SaleUpdateService
             }
         }
 
-        DB::transaction(function () use ($sale, $request, $status, $oldDocumentNumber, $wasQuote, $isNowSale, $wasDraft, $isFinishingDraft) {
+        DB::transaction(function () use ($sale, $request, $status, $oldDocumentNumber, $wasQuote, $isNowSale, $wasDraft, $isFinishingDraft, $isDraft, $docType) {
             $updateData = $request->only([
                 'document_number',
                 'client_id',
@@ -389,8 +416,16 @@ class SaleUpdateService
                 $updateData['work_order_number'] = $wo ? $wo->number : null;
             }
 
-            // Si se está convirtiendo a factura y no tiene secuencial oficial asignado
-            if ($request->has('document_type') && $request->document_type === 'invoice' && $sale->document_type !== 'invoice') {
+            // Si se mantiene como borrador, conservar su código BORR- sin consumir secuencial oficial
+            if ($isDraft) {
+                $updateData['document_number'] = $oldDocumentNumber;
+            } elseif ($isFinishingDraft && (empty($updateData['document_number']) || str_starts_with(strtoupper((string) $oldDocumentNumber), 'BORR-') || str_starts_with(strtoupper((string) ($updateData['document_number'] ?? '')), 'BORR-'))) {
+                // Al finalizar un borrador, asignar recién el secuencial oficial definitivo
+                $updateData['document_number'] = $docType === 'quote'
+                    ? SequenceService::consumeQuoteNumber(null)
+                    : SequenceService::consumeNumber($docType, null);
+            } elseif ($request->has('document_type') && $request->document_type === 'invoice' && $sale->document_type !== 'invoice') {
+                // Si se está convirtiendo a factura y no tiene secuencial oficial asignado
                 $updateData['document_type'] = 'invoice';
                 if (empty($updateData['document_number']) || $updateData['document_number'] === $oldDocumentNumber) {
                     $updateData['document_number'] = SequenceService::getNextInvoiceNumber($request->document_number);
@@ -565,48 +600,57 @@ class SaleUpdateService
                     'tax_amount' => $taxAmount,
                     'total' => $total,
                 ]);
+            }
 
-                $currentUserId = auth('api')->id() ?? auth()->id() ?? $sale->user_id ?? \App\Models\User::first()?->id ?? 1;
+            $currentUserId = auth('api')->id() ?? auth()->id() ?? $sale->user_id ?? \App\Models\User::first()?->id ?? 1;
 
-                if (!$wasQuote && !$wasDraft && $sale->document_type !== 'quote' && $sale->status !== 'draft') {
-                    $this->financeService->processFinancialRecord($sale, $request->all(), $currentUserId);
-                }
+            if (!$wasQuote && !$wasDraft && $sale->document_type !== 'quote' && $sale->status !== 'draft') {
+                $this->financeService->processFinancialRecord($sale, $request->all(), $currentUserId);
+            }
 
-                if (($wasQuote && $isNowSale) || $isFinishingDraft) {
-                    $sale->status = 'completed';
-                    $sale->save();
+            if (($wasQuote && $isNowSale) || $isFinishingDraft) {
+                $sale->status = $status;
+                $sale->save();
 
-                    foreach ($request->items as $item) {
-                        if (isset($item['product_id']) && $item['product_id']) {
-                            $product = ModelsProduct::where('id', $item['product_id'])->lockForUpdate()->first();
-                            if ($product && (int) $product->item_type === 1) {
-                                $qty = (float) ($item['quantity'] ?? 1);
-                                if ($product->stock < $qty) {
-                                    throw new \Exception("Stock insuficiente al finalizar venta para el producto '{$product->description}'. Disponible: {$product->stock}, Solicitado: {$qty}");
-                                }
-                                $product->decrement('stock', $qty);
+                $itemsToDeduct = $request->has('items')
+                    ? $request->items
+                    : $sale->details()->get()->map(fn ($d) => [
+                        'product_id' => $d->product_id,
+                        'quantity' => $d->quantity,
+                    ])->toArray();
+
+                foreach ($itemsToDeduct as $item) {
+                    if (isset($item['product_id']) && $item['product_id']) {
+                        $product = ModelsProduct::where('id', $item['product_id'])->lockForUpdate()->first();
+                        if ($product && (int) $product->item_type === 1) {
+                            $qty = (float) ($item['quantity'] ?? 1);
+                            if ((float) ($product->stock ?? 0) <= 0 || (float) $product->stock < $qty) {
+                                throw new \Exception("Stock insuficiente al finalizar venta para el producto '{$product->description}'. Disponible: {$product->stock}, Solicitado: {$qty}");
                             }
+                            $product->decrement('stock', $qty);
                         }
                     }
+                }
 
-                    if ($request->document_type !== 'quote') {
-                        $this->financeService->processFinancialRecord($sale, $request->all(), $currentUserId);
+                if ($docType !== 'quote') {
+                    $this->financeService->processFinancialRecord($sale, $request->all(), $currentUserId);
 
-                        if ($sale->work_order_id) {
-                            $linkedWorkOrder = WorkOrder::find($sale->work_order_id);
-                            if ($linkedWorkOrder) {
-                                WorkOrderSaleSync::markAsDelivered($linkedWorkOrder);
-                            }
+                    if ($sale->work_order_id) {
+                        $linkedWorkOrder = WorkOrder::find($sale->work_order_id);
+                        if ($linkedWorkOrder) {
+                            WorkOrderSaleSync::markAsDelivered($linkedWorkOrder);
                         }
                     }
                 }
             }
         });
 
-        $this->reminderService->syncReplacementReminders($sale);
+        if (!$isDraft && $sale->status !== 'draft') {
+            $this->reminderService->syncReplacementReminders($sale);
+        }
 
-        // Despachar job SRI si es factura y aún no ha sido encolada/autorizada
-        if ($sale->document_type === 'invoice' && (empty($sale->sri_status) || $sale->sri_status === 'CREADA')) {
+        // Despachar job SRI únicamente si es factura definitiva (JAMÁS en borradores ni anuladas)
+        if (!$isDraft && $sale->status !== 'draft' && $sale->status !== 'canceled' && $sale->document_type === 'invoice' && (empty($sale->sri_status) || $sale->sri_status === 'CREADA')) {
             try {
                 $sale->update(['sri_status' => 'CREADA']);
                 if (config('sri.autoprocess', true)) {

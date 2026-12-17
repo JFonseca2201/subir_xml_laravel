@@ -32,6 +32,16 @@ class SaleSriService
             ];
         }
 
+        if (in_array($sale->status, ['draft', 'canceled'], true)) {
+            return [
+                'status' => 422,
+                'data' => [
+                    'success' => false,
+                    'message' => 'No se puede enviar al SRI un borrador o una venta anulada.',
+                ]
+            ];
+        }
+
         if ($sale->sri_status === 'AUTORIZADA') {
             return [
                 'status' => 422,
@@ -199,6 +209,16 @@ class SaleSriService
                 'data' => [
                     'success' => false,
                     'message' => 'Solo se pueden enviar por correo facturas electrónicas.',
+                ]
+            ];
+        }
+
+        if (in_array($sale->status, ['draft', 'canceled'], true)) {
+            return [
+                'status' => 422,
+                'data' => [
+                    'success' => false,
+                    'message' => 'No se puede enviar por correo un borrador o una factura anulada.',
                 ]
             ];
         }

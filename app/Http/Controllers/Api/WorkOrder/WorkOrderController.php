@@ -62,26 +62,43 @@ class WorkOrderController extends Controller
         }
         $validated['status'] = $request->boolean('is_draft') ? 'draft' : 'received';
 
-        if (!$request->boolean('is_draft')) {
-            // Validar stock antes de crear la orden de trabajo
-            if (isset($validated['items']) && is_array($validated['items'])) {
-                foreach ($validated['items'] as $item) {
-                    if (isset($item['type']) && $item['type'] === 'service') {
-                        continue;
-                    }
-                    if (isset($item['product_id']) && $item['product_id']) {
-                        $product = Product::find($item['product_id']);
-                        if ($product && $product->stock < $item['quantity']) {
-                            return response()->json([
-                                'success' => false,
-                                'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$product->stock}, Solicitado: {$item['quantity']}",
-                                'error' => 'stock_insufficient'
-                            ], 400);
-                        }
-                    }
+        // Validar stock estricto (acumulado por producto físico) antes de crear orden o borrador
+        if (isset($validated['items']) && is_array($validated['items'])) {
+            $requestedByProduct = [];
+            foreach ($validated['items'] as $item) {
+                if (isset($item['type']) && $item['type'] === 'service') {
+                    continue;
+                }
+                if (!empty($item['product_id'])) {
+                    $pid = (int) $item['product_id'];
+                    $requestedByProduct[$pid] = ($requestedByProduct[$pid] ?? 0) + (float) ($item['quantity'] ?? 1);
                 }
             }
 
+            foreach ($requestedByProduct as $productId => $totalQty) {
+                $product = Product::find($productId);
+                if ($product && (int) $product->item_type === 1) {
+                    $available = (float) ($product->stock ?? 0);
+                    if ($available <= 0) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => "El producto «{$product->description}» tiene stock 0 (agotado) y no puede incluirse en la orden de trabajo.",
+                            'error' => 'stock_insufficient'
+                        ], 422);
+                    }
+                    if ($available < $totalQty) {
+                        $missing = round($totalQty - $available, 2);
+                        return response()->json([
+                            'success' => false,
+                            'message' => "Stock insuficiente para el producto: {$product->description}. Disponible: {$available}, Solicitado: {$totalQty} (faltan {$missing}).",
+                            'error' => 'stock_insufficient'
+                        ], 422);
+                    }
+                }
+            }
+        }
+
+        if (!$request->boolean('is_draft')) {
             // Validar descuentos máximos
             if (isset($validated['items']) && is_array($validated['items'])) {
                 foreach ($validated['items'] as $item) {
@@ -226,32 +243,53 @@ class WorkOrderController extends Controller
         $validated['status'] = $request->boolean('is_draft') ? 'draft' : 'received';
 
 
-        if (!$request->boolean('is_draft')) {
-            // Validar stock antes de actualizar (restando la cantidad que ya estaba asignada previamente a esta orden)
-            if (isset($validated['items']) && is_array($validated['items'])) {
-                $existingItems = $workOrder->items()->whereNotNull('product_id')->pluck('quantity', 'product_id')->toArray();
-                foreach ($validated['items'] as $item) {
-                    if (isset($item['type']) && $item['type'] === 'service') {
-                        continue;
-                    }
-                    if (isset($item['product_id']) && $item['product_id']) {
-                        $product = Product::find($item['product_id']);
-                        if ($product) {
-                            $existingQty = $existingItems[$item['product_id']] ?? 0;
-                            $additionalQty = $item['quantity'] - $existingQty;
+        // Validar stock acumulado antes de actualizar (incluyendo borradores)
+        if (isset($validated['items']) && is_array($validated['items'])) {
+            $existingItems = [];
+            foreach ($workOrder->items()->whereNotNull('product_id')->get() as $existingItem) {
+                $pid = (int) $existingItem->product_id;
+                $existingItems[$pid] = ($existingItems[$pid] ?? 0) + (float) $existingItem->quantity;
+            }
 
-                            if ($additionalQty > 0 && $product->stock < $additionalQty) {
-                                return response()->json([
-                                    'success' => false,
-                                    'message' => "Stock insuficiente para el producto: {$product->description}. Stock disponible: {$product->stock}, Requerido adicional: {$additionalQty}",
-                                    'error' => 'stock_insufficient'
-                                ], 400);
-                            }
-                        }
-                    }
+            $requestedByProduct = [];
+            foreach ($validated['items'] as $item) {
+                if (isset($item['type']) && $item['type'] === 'service') {
+                    continue;
+                }
+                if (!empty($item['product_id'])) {
+                    $pid = (int) $item['product_id'];
+                    $requestedByProduct[$pid] = ($requestedByProduct[$pid] ?? 0) + (float) ($item['quantity'] ?? 1);
                 }
             }
 
+            foreach ($requestedByProduct as $productId => $totalQty) {
+                $product = Product::find($productId);
+                if ($product && (int) $product->item_type === 1) {
+                    $available = (float) ($product->stock ?? 0);
+                    $existingQty = $existingItems[$productId] ?? 0;
+                    $additionalQty = $totalQty - $existingQty;
+
+                    if ($existingQty <= 0 && $available <= 0) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => "El producto «{$product->description}» tiene stock 0 (agotado) y no puede incluirse en la orden de trabajo.",
+                            'error' => 'stock_insufficient'
+                        ], 422);
+                    }
+
+                    if ($additionalQty > 0 && $available < $additionalQty) {
+                        $missing = round($additionalQty - $available, 2);
+                        return response()->json([
+                            'success' => false,
+                            'message' => "Stock insuficiente para el producto: {$product->description}. Disponible: {$available}, Requerido adicional: {$additionalQty} (faltan {$missing}).",
+                            'error' => 'stock_insufficient'
+                        ], 422);
+                    }
+                }
+            }
+        }
+
+        if (!$request->boolean('is_draft')) {
             // Validar descuentos
             if (isset($validated['items']) && is_array($validated['items'])) {
                 foreach ($validated['items'] as $item) {
