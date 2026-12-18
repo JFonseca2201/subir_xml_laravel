@@ -152,24 +152,24 @@ class DistributorCatalogPdfController extends Controller
 
             if (mb_strlen($searchTerm) < 2) {
                 return response()->json([
-                    'status'       => 200,
-                    'success'      => true,
-                    'data'         => [],
-                    'total'        => 0,
-                    'current_page' => 1,
-                    'last_page'    => 1,
-                    'per_page'     => $perPage,
+                    'status'                   => 200,
+                    'success'                  => true,
+                    'data'                     => [],
+                    'total'                    => 0,
+                    'current_page'             => 1,
+                    'last_page'                => 1,
+                    'per_page'                 => $perPage,
+                    'matching_catalog_ids'     => [],
+                    'matching_catalog_counts'  => (object) [],
+                    'matching_supplier_counts' => (object) [],
                 ]);
             }
 
-            // Obtener únicamente los catálogos completados desde la base de datos (metadatos)
-            $catalogQuery = DistributorCatalog::query()->where('status', 'completed');
-
-            if ($supplierId && $supplierId !== 'all') {
-                $catalogQuery->where('supplier_id', $supplierId);
-            }
-
-            $catalogs = $catalogQuery->orderBy('supplier_name', 'asc')->get();
+            // Obtener todos los catálogos completados para conocer coincidencias por catálogo y distribuidor
+            $catalogs = DistributorCatalog::query()
+                ->where('status', 'completed')
+                ->orderBy('supplier_name', 'asc')
+                ->get();
 
             $tokens = array_filter(
                 explode(' ', mb_strtolower($searchTerm)),
@@ -290,8 +290,34 @@ class DistributorCatalogPdfController extends Controller
                 }
             }
 
-            // Priorizar coincidencias exactas por línea (1 producto = 1 fila). Usar parciales solo si no hubo exactas.
-            $allMatches = !empty($exactMatches) ? $exactMatches : $partialMatches;
+            // Calcular conteo global de coincidencias por catálogo y distribuidor (independiente del filtro de proveedor)
+            $globalMatches = !empty($exactMatches) ? $exactMatches : $partialMatches;
+            $matchingCatalogCounts = [];
+            $matchingSupplierCounts = [];
+            foreach ($globalMatches as $row) {
+                $cid = (int) $row['catalog_id'];
+                $matchingCatalogCounts[$cid] = ($matchingCatalogCounts[$cid] ?? 0) + 1;
+                if (!empty($row['supplier_id'])) {
+                    $sid = (int) $row['supplier_id'];
+                    $matchingSupplierCounts[$sid] = ($matchingSupplierCounts[$sid] ?? 0) + 1;
+                }
+            }
+
+            // Aplicar filtro de distribuidor sobre los resultados si el usuario seleccionó uno específico
+            if ($supplierId && $supplierId !== 'all') {
+                $filteredExact = array_values(array_filter(
+                    $exactMatches,
+                    fn($row) => (string) ($row['supplier_id'] ?? '') === (string) $supplierId
+                ));
+                $filteredPartial = array_values(array_filter(
+                    $partialMatches,
+                    fn($row) => (string) ($row['supplier_id'] ?? '') === (string) $supplierId
+                ));
+                $allMatches = !empty($filteredExact) ? $filteredExact : $filteredPartial;
+            } else {
+                // Priorizar coincidencias exactas por línea (1 producto = 1 fila). Usar parciales solo si no hubo exactas.
+                $allMatches = $globalMatches;
+            }
 
             // Quitar campo interno _score antes de responder
             $allMatches = array_map(function ($row) {
@@ -305,14 +331,17 @@ class DistributorCatalogPdfController extends Controller
             $items = array_slice($allMatches, $offset, $perPage);
 
             return response()->json([
-                'status'       => 200,
-                'success'      => true,
-                'data'         => $items,
-                'total'        => $total,
-                'current_page' => $page,
-                'last_page'    => $lastPage,
-                'per_page'     => $perPage,
-                'query'        => $searchTerm,
+                'status'                   => 200,
+                'success'                  => true,
+                'data'                     => $items,
+                'total'                    => $total,
+                'current_page'             => $page,
+                'last_page'                => $lastPage,
+                'per_page'                 => $perPage,
+                'query'                    => $searchTerm,
+                'matching_catalog_ids'     => array_keys($matchingCatalogCounts),
+                'matching_catalog_counts'  => empty($matchingCatalogCounts) ? (object) [] : $matchingCatalogCounts,
+                'matching_supplier_counts' => empty($matchingSupplierCounts) ? (object) [] : $matchingSupplierCounts,
             ]);
         } catch (Throwable $e) {
             Log::error("Error al buscar en catálogos PDF: " . $e->getMessage());
