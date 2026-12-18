@@ -168,6 +168,7 @@ class SaleController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        $isDraftRequest = $request->boolean('is_draft');
         $request->validate([
             'document_type' => 'required|in:quote,sale_note,invoice',
             'document_number' => 'nullable|string',
@@ -189,9 +190,9 @@ class SaleController extends Controller
             'items.*.price' => 'required|numeric',
             'items.*.discount' => 'required|numeric',
             'payment_distributions' => 'nullable|array',
-            'payment_distributions.*.account_id' => 'required|exists:accounts,id',
-            'payment_distributions.*.amount' => 'required|numeric|min:0',
-            'payment_distributions.*.payment_method' => 'required|string',
+            'payment_distributions.*.account_id' => $isDraftRequest ? 'nullable|exists:accounts,id' : 'required|exists:accounts,id',
+            'payment_distributions.*.amount' => $isDraftRequest ? 'nullable|numeric|min:0' : 'required|numeric|min:0',
+            'payment_distributions.*.payment_method' => $isDraftRequest ? 'nullable|string' : 'required|string',
             'technicians' => 'nullable|array',
             'technicians.*' => 'exists:employees,id',
             'is_draft' => 'nullable|boolean',
@@ -276,6 +277,7 @@ class SaleController extends Controller
      */
     public function update(Request $request, int $id): JsonResponse
     {
+        $isDraftRequest = $request->boolean('is_draft');
         $request->validate([
             'document_number' => 'nullable|string|unique:sales,document_number,' . $id,
             'client_id' => 'nullable|exists:clients,id',
@@ -295,8 +297,8 @@ class SaleController extends Controller
             'items.*.price' => 'required|numeric',
             'items.*.discount' => 'required|numeric',
             'payment_distributions' => 'nullable|array',
-            'payment_distributions.*.account_id' => 'required|exists:accounts,id',
-            'payment_distributions.*.payment_method' => 'required|string',
+            'payment_distributions.*.account_id' => $isDraftRequest ? 'nullable|exists:accounts,id' : 'required|exists:accounts,id',
+            'payment_distributions.*.payment_method' => $isDraftRequest ? 'nullable|string' : 'required|string',
             'is_draft' => 'nullable|boolean',
             'technicians' => 'nullable|array',
             'technicians.*' => 'exists:employees,id',
