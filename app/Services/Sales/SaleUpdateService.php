@@ -421,9 +421,12 @@ class SaleUpdateService
                 $updateData['document_number'] = $oldDocumentNumber;
             } elseif ($isFinishingDraft && (empty($updateData['document_number']) || str_starts_with(strtoupper((string) $oldDocumentNumber), 'BORR-') || str_starts_with(strtoupper((string) ($updateData['document_number'] ?? '')), 'BORR-'))) {
                 // Al finalizar un borrador, asignar recién el secuencial oficial definitivo
+                $requestedFinalNumber = (!empty($updateData['document_number']) && !str_starts_with(strtoupper((string) $updateData['document_number']), 'BORR-'))
+                    ? $updateData['document_number']
+                    : null;
                 $updateData['document_number'] = $docType === 'quote'
-                    ? SequenceService::consumeQuoteNumber(null)
-                    : SequenceService::consumeNumber($docType, null);
+                    ? SequenceService::consumeQuoteNumber($requestedFinalNumber)
+                    : SequenceService::consumeNumber($docType, $requestedFinalNumber);
             } elseif ($request->has('document_type') && $request->document_type === 'invoice' && $sale->document_type !== 'invoice') {
                 // Si se está convirtiendo a factura y no tiene secuencial oficial asignado
                 $updateData['document_type'] = 'invoice';

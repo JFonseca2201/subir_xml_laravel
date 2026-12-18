@@ -278,8 +278,11 @@ class SaleController extends Controller
     public function update(Request $request, int $id): JsonResponse
     {
         $isDraftRequest = $request->boolean('is_draft');
+        $existingSaleStatus = Sale::where('id', $id)->value('status');
         $request->validate([
-            'document_number' => 'nullable|string|unique:sales,document_number,' . $id,
+            'document_number' => ($isDraftRequest || $existingSaleStatus === 'draft')
+                ? 'nullable|string'
+                : 'nullable|string|unique:sales,document_number,' . $id,
             'client_id' => 'nullable|exists:clients,id',
             'vehicle_id' => 'nullable|exists:vehicles,id',
             'mileage' => 'nullable|integer',
