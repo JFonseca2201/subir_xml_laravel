@@ -546,7 +546,7 @@ class SaleController extends Controller
     /**
      * Enviar cotización por correo electrónico con PDF adjunto.
      */
-    public function enviarCotizacionPorCorreo(int $id): JsonResponse
+    public function enviarCotizacionPorCorreo(Request $request, int $id): JsonResponse
     {
         try {
             $sale = Sale::with(['client', 'vehicle'])->find($id);
@@ -558,7 +558,7 @@ class SaleController extends Controller
                 ], 404);
             }
 
-            $result = $this->pdfService->enviarCotizacionPorCorreo($sale);
+            $result = $this->pdfService->enviarCotizacionPorCorreo($sale, $request->input('email'));
             return response()->json($result['data'], $result['status']);
         } catch (Exception $e) {
             Log::error('Error al despachar correo: ' . $e->getMessage());

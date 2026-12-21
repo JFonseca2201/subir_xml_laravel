@@ -130,8 +130,20 @@ class ClientController extends Controller
             'name' => ['exclude_if:type_client,2', 'nullable', 'string', 'max:255', 'regex:/^[a-zA-ZáéíóúÁÉÍÓÚñÑüÜ\s\']+$/u'],
             'surname' => ['exclude_if:type_client,2', 'nullable', 'string', 'max:255', 'regex:/^[a-zA-ZáéíóúÁÉÍÓÚñÑüÜ\s\']+$/u'],
             'full_name' => 'required_if:type_client,2|string|max:255|unique:clients',
-            'phone' => ['required', 'string', 'max:20', 'regex:/^[0-9+\-\s()]+$/'],
-            'email' => 'nullable|email|max:255',
+            'phone' => [
+                'required',
+                'string',
+                'max:20',
+                'regex:/^[0-9+\-\s()]+$/',
+                function ($attribute, $value, $fail) {
+                    $digits = preg_replace('/\D/', '', (string) $value);
+                    $len = strlen($digits);
+                    if ($len !== 9 && $len !== 10) {
+                        $fail('El teléfono debe tener 9 dígitos (convencional) o 10 dígitos (celular).');
+                    }
+                },
+            ],
+            'email' => 'required|email|max:255',
             'type_document' => 'nullable|string|max:10',
             'n_document' => [
                 'required',
@@ -329,8 +341,20 @@ class ClientController extends Controller
             'name' => ['exclude_if:type_client,2', 'nullable', 'string', 'max:255', 'regex:/^[a-zA-ZáéíóúÁÉÍÓÚñÑüÜ\s\']+$/u'],
             'surname' => ['exclude_if:type_client,2', 'nullable', 'string', 'max:255', 'regex:/^[a-zA-ZáéíóúÁÉÍÓÚñÑüÜ\s\']+$/u'],
             'full_name' => 'nullable|string|max:255|unique:clients,full_name,' . $id,
-            'phone' => ['required', 'string', 'max:20', 'regex:/^[0-9+\-\s()]+$/'],
-            'email' => 'nullable|email|max:255',
+            'phone' => [
+                'required',
+                'string',
+                'max:20',
+                'regex:/^[0-9+\-\s()]+$/',
+                function ($attribute, $value, $fail) {
+                    $digits = preg_replace('/\D/', '', (string) $value);
+                    $len = strlen($digits);
+                    if ($len !== 9 && $len !== 10) {
+                        $fail('El teléfono debe tener 9 dígitos (convencional) o 10 dígitos (celular).');
+                    }
+                },
+            ],
+            'email' => 'required|email|max:255',
             'type_client' => 'nullable|string|max:50',
             'type_document' => 'nullable|string|max:10',
             'n_document' => [

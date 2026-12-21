@@ -381,15 +381,32 @@ class ElectronicInvoiceService
 
             if (empty($email) || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 Log::info("[SRI] No se envió correo para venta #{$sale->id}: Cliente sin email válido.");
+                $sale->update([
+                    'email_send_status' => 'failed',
+                    'email_send_error'  => 'Cliente sin correo electrónico válido.',
+                ]);
                 return false;
             }
 
             Mail::to($email)->send(new InvoiceElectronicMail($sale));
+            $sale->update([
+                'email_sent_at'     => now(),
+                'email_sent_to'     => $email,
+                'email_send_status' => 'sent',
+                'email_send_error'  => null,
+            ]);
             Log::info("[SRI] Correo de Factura #{$sale->id} enviado exitosamente a: {$email}");
             return true;
 
         } catch (Exception $e) {
             Log::error("[SRI] Error al enviar correo de Factura #{$sale->id}: " . $e->getMessage());
+            try {
+                $sale->update([
+                    'email_sent_to'     => $destinatario ?: ($sale->client->email ?? $sale->email_sent_to),
+                    'email_send_status' => 'failed',
+                    'email_send_error'  => mb_substr($e->getMessage(), 0, 500),
+                ]);
+            } catch (Exception $_) {}
             return false;
         }
     }

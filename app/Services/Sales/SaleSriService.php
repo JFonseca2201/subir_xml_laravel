@@ -240,13 +240,17 @@ class SaleSriService
         }
 
         $sent = $this->electronicInvoiceService->enviarPorCorreo($sale, $email);
+        $sale->refresh();
 
         if ($sent) {
             return [
                 'status' => 200,
                 'data' => [
-                    'success' => true,
-                    'message' => "Factura enviada exitosamente a {$email}",
+                    'success'           => true,
+                    'message'           => "Factura enviada exitosamente a {$email}",
+                    'email_sent_at'     => $sale->email_sent_at,
+                    'email_sent_to'     => $sale->email_sent_to,
+                    'email_send_status' => $sale->email_send_status,
                 ]
             ];
         }
@@ -254,8 +258,10 @@ class SaleSriService
         return [
             'status' => 500,
             'data' => [
-                'success' => false,
-                'message' => 'No se pudo enviar el correo. Verifique la configuración SMTP.',
+                'success'           => false,
+                'message'           => 'No se pudo enviar el correo. Verifique la configuración SMTP.',
+                'email_send_status' => $sale->email_send_status,
+                'email_send_error'  => $sale->email_send_error,
             ]
         ];
     }

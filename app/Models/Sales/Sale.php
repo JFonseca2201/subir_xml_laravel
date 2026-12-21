@@ -43,6 +43,10 @@ class Sale extends Model
         'sri_error',
         'xml_path',
         'pdf_path',
+        'email_sent_at',
+        'email_sent_to',
+        'email_send_status',
+        'email_send_error',
         'converted_to_sale_id',
         'cancellation_reason'
     ];
@@ -50,6 +54,7 @@ class Sale extends Model
     protected $casts = [
         'service_date'           => 'date',
         'sri_authorization_date' => 'datetime',
+        'email_sent_at'          => 'datetime',
         'is_credited'            => 'boolean',
         'subtotal'               => 'decimal:2',
         'tax_amount'             => 'decimal:2',

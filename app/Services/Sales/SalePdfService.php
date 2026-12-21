@@ -198,14 +198,15 @@ class SalePdfService
     /**
      * Envía cotización o comprobante de venta por correo electrónico con PDF adjunto.
      */
-    public function enviarCotizacionPorCorreo(Sale $sale): array
+    public function enviarCotizacionPorCorreo(Sale $sale, ?string $emailDestino = null): array
     {
-        if (empty($sale->client->email)) {
+        $targetEmail = trim((string) ($emailDestino ?: ($sale->client->email ?? '')));
+        if (empty($targetEmail) || !filter_var($targetEmail, FILTER_VALIDATE_EMAIL)) {
             return [
-                'status' => 400,
+                'status' => 422,
                 'data' => [
                     'success' => false,
-                    'message' => 'El cliente asignado no tiene una dirección de correo electrónico registrada.'
+                    'message' => 'El cliente asignado no tiene una dirección de correo electrónico válida registrada.'
                 ]
             ];
         }
@@ -231,15 +232,37 @@ class SalePdfService
         $pdfRawData = $pdf->output();
         $pdfFileName = PdfHelper::formatFileName($sale->document_type, $sale->document_number, $sale->client, $sale->vehicle);
 
-        Mail::to($sale->client->email)->send(
-            new TestNotificationMail($data, $pdfRawData, $pdfFileName)
-        );
+        try {
+            Mail::to($targetEmail)->send(
+                new TestNotificationMail($data, $pdfRawData, $pdfFileName)
+            );
+
+            $sale->update([
+                'email_sent_at'     => now(),
+                'email_sent_to'     => $targetEmail,
+                'email_send_status' => 'sent',
+                'email_send_error'  => null,
+            ]);
+            $sale->refresh();
+        } catch (\Throwable $e) {
+            $sale->update([
+                'email_sent_to'     => $targetEmail,
+                'email_send_status' => 'failed',
+                'email_send_error'  => mb_substr($e->getMessage(), 0, 500),
+            ]);
+            throw $e;
+        }
 
         return [
             'status' => 200,
             'data' => [
-                'success' => true,
-                'message' => $isQuote ? '¡Cotización enviada al correo del cliente con éxito!' : '¡Comprobante de venta enviado al correo del cliente con éxito!'
+                'success'           => true,
+                'message'           => $isQuote
+                    ? "¡Cotización enviada a {$targetEmail} con éxito!"
+                    : "¡Comprobante de venta enviado a {$targetEmail} con éxito!",
+                'email_sent_at'     => $sale->email_sent_at,
+                'email_sent_to'     => $sale->email_sent_to,
+                'email_send_status' => $sale->email_send_status,
             ]
         ];
     }
