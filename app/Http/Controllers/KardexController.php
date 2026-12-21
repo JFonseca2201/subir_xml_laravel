@@ -21,7 +21,7 @@ class KardexController extends Controller
             $movimientoTipo = $request->get('movimiento_tipo'); // income, expense, o null para todos
             $startDate = $request->get('start_date');
             $endDate = $request->get('end_date');
-            $perPage = $request->get('per_page', 50);
+            $perPage = $request->get('per_page', 15);
 
             // Establecer rango de fechas por defecto (mes actual)
             if (!$startDate || !$endDate) {
@@ -820,7 +820,7 @@ class KardexController extends Controller
             $endDate = $request->get('end_date');
             $documentType = $request->get('document_type', 'all');
             $paymentStatus = $request->get('payment_status', 'all');
-            $perPage = (int) $request->get('per_page', 20);
+            $perPage = (int) $request->get('per_page', 15);
 
             // Base query de ventas / transacciones
             $query = \App\Models\Sales\Sale::with([

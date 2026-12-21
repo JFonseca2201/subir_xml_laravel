@@ -16,7 +16,7 @@ class ProductCategorieController extends Controller
     public function index(Request $request)
     {
         $search = $request->get('search');
-        $perPage = $request->get('per_page', 10);
+        $perPage = $request->get('per_page', 15);
 
         //$categories = ProductCategorie::where('title', 'ilike', '%' . $search . '%')->orderBy('title', 'ASC')->get();
         $categories = ProductCategorie::where('title', 'LIKE', '%' . $search . '%')->orderBy('title', 'ASC')->paginate($perPage);

@@ -110,7 +110,7 @@ class SparePartRequestController extends Controller
             });
         }
 
-        $per_page = $request->get('per_page', 10);
+        $per_page = $request->get('per_page', 15);
         $requests = $query->orderBy('id', 'desc')->paginate($per_page);
 
         $responsePayload = $requests->toArray();

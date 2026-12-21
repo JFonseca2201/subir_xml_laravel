@@ -302,7 +302,7 @@ class DailyCashCountController extends Controller
             $query->where('count_date', '<=', $request->end_date);
         }
 
-        $perPage = $request->input('per_page', 20);
+        $perPage = $request->input('per_page', 15);
         $counts = $query->paginate($perPage);
 
         $counts->getCollection()->transform(function ($item) {

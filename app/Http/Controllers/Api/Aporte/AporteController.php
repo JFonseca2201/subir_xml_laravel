@@ -64,7 +64,7 @@ class AporteController extends Controller
         }
 
         $total = (clone $query)->count();
-        $perPage = max(1, min((int) $request->input('per_page', 25), 100));
+        $perPage = max(1, min((int) $request->input('per_page', 15), 100));
         $page = max(1, (int) $request->input('page', 1));
         $lastPage = max(1, (int) ceil($total / $perPage));
 

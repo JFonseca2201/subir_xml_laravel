@@ -172,7 +172,7 @@ class PedidoDistribuidorController extends Controller
                 $query->where('created_at', '<=', $request->end_date . ' 23:59:59');
             }
 
-            $pedidos = $query->orderBy('id', 'desc')->paginate(10);
+            $pedidos = $query->orderBy('id', 'desc')->paginate((int) $request->get('per_page', 15));
 
             return response()->json([
                 'status' => 200,

@@ -26,8 +26,8 @@ class DistributorCatalogController extends Controller
             $category = $request->get('category');
             $search = $request->get('search');
             $stockStatus = $request->get('stock_status');
-            $perPage = (int) $request->get('per_page', 25);
-            if ($perPage <= 0) $perPage = 25;
+            $perPage = (int) $request->get('per_page', 15);
+            if ($perPage <= 0) $perPage = 15;
 
             $query = DistributorCatalogItem::query()->with('supplier:id,name,ruc');
 

@@ -23,7 +23,7 @@ class PartnerContributionController extends Controller
                 });
             })
             ->latest()
-            ->paginate(10);
+            ->paginate((int) request()->get('per_page', 15));
 
         return response()->json($contributions);
     }

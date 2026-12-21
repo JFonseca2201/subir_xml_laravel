@@ -15,7 +15,7 @@ class TransferController extends Controller
         return response()->json(
             Transfer::with(['fromAccount', 'toAccount'])
             ->latest()
-            ->paginate(10),
+            ->paginate((int) request()->get('per_page', 15)),
         );
     }
 

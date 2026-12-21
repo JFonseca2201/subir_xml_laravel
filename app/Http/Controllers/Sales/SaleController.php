@@ -147,7 +147,7 @@ class SaleController extends Controller
 
             $sales = $query->orderBy('service_date', 'desc')
                 ->orderBy('id', 'desc')
-                ->paginate(10);
+                ->paginate((int) $request->get('per_page', 15));
 
             return response()->json([
                 'success' => true,

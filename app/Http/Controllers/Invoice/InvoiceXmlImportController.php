@@ -25,7 +25,7 @@ class InvoiceXmlImportController extends Controller
         $start_date = $request->start_date;
         $end_date = $request->end_date;
         $page = $request->get('page', 1);
-        $per_page = $request->get('per_page', 10);
+        $per_page = $request->get('per_page', 15);
 
         $invoices = Invoice::with(['supplier', 'invoice_items', 'expenseDetails', 'financeRecords', 'accountPayable'])
             ->filterAdvance($search, $start_date, $end_date, $supplier)

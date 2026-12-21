@@ -12,7 +12,7 @@ class EmployeePaymentController extends Controller
 {
     public function index()
     {
-        return response()->json(EmployeePayment::latest()->paginate(10));
+        return response()->json(EmployeePayment::latest()->paginate((int) request()->get('per_page', 15)));
     }
 
     public function store(Request $request)

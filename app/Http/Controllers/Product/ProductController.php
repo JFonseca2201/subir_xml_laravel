@@ -39,7 +39,7 @@ class ProductController extends Controller
             $inventory_status = $request->get('inventory_status');
             $usage_type = $request->get('usage_type');
             $page = $request->get('page', 1);
-            $per_page = $request->get('per_page', 10);
+            $per_page = $request->get('per_page', 15);
 
             // Aplicar filtros usando el scope
             $products = Product::with(['categorie', 'warehouse', 'unit', 'supplier'])

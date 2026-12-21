@@ -157,7 +157,7 @@ class VehicleController extends Controller
             }
         }
 
-        $per_page = $request->get('per_page', 10);
+        $per_page = $request->get('per_page', 15);
         $vehicles = $query->with('client')->orderBy('id', 'desc')->paginate($per_page);
 
         return response()->json($vehicles);

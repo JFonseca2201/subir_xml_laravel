@@ -20,7 +20,7 @@ class EmployeeController extends Controller
             $search = $request->get('search', '');
             $status = $request->get('status', 'active'); // active, inactive, all
             $page = $request->get('page', 1);
-            $per_page = $request->get('per_page', 10);
+            $per_page = $request->get('per_page', 15);
 
             /** @var \Illuminate\Database\Eloquent\Builder $query */
             $query = Employee::with(['creator:id,name,email']);

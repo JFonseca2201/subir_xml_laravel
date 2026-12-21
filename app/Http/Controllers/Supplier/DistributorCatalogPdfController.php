@@ -148,7 +148,7 @@ class DistributorCatalogPdfController extends Controller
             $searchTerm = trim((string) $request->get('search', ''));
             $supplierId = $request->get('supplier_id');
             $page = max(1, (int) $request->get('page', 1));
-            $perPage = max(5, min(100, (int) $request->get('per_page', 20)));
+            $perPage = max(5, min(100, (int) $request->get('per_page', 15)));
 
             if (mb_strlen($searchTerm) < 2) {
                 return response()->json([

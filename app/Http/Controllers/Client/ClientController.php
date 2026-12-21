@@ -38,7 +38,7 @@ class ClientController extends Controller
         }
 
         $page = $request->get('page', 1);
-        $per_page = $request->get('per_page', 10);
+        $per_page = $request->get('per_page', 15);
 
         $clients = $query->with(['user', 'sucursal'])
             ->orderBy('id', 'desc')

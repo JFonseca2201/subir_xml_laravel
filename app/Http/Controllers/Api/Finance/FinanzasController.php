@@ -109,7 +109,7 @@ class FinanzasController extends Controller
             });
         }
 
-        $perPage = max(1, min((int) $request->input('per_page', 25), 100));
+        $perPage = max(1, min((int) $request->input('per_page', 15), 100));
         $currentPage = max(1, (int) $request->input('page', 1));
 
         // Consolidar pagos mixtos de ventas (1 fila por factura) antes de paginar para que nunca se partan tramos entre páginas

@@ -18,7 +18,7 @@ class SupplierController extends Controller
     {
         try {
             $search = $request->search;
-            $perPage = $request->get('per_page', 10);
+            $perPage = $request->get('per_page', 15);
 
             if ($perPage == -1 || $perPage == '-1' || $perPage === 'all') {
                 $perPage = 10000;

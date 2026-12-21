@@ -54,7 +54,7 @@ class ProductReturnController extends Controller
                 $query->where('created_at', '<=', $request->end_date . ' 23:59:59');
             }
 
-            $returns = $query->orderBy('created_at', 'desc')->paginate(10);
+            $returns = $query->orderBy('created_at', 'desc')->paginate((int) $request->get('per_page', 15));
 
             return response()->json([
                 'success' => true,
