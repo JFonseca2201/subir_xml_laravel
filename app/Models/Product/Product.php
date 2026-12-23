@@ -135,7 +135,18 @@ class Product extends Model
             $query->where('unit_id', $unit_id);
         }
         if ($disponibilidad) {
-            $query->where('state', $disponibilidad);
+            if ($disponibilidad === 'con_stock') {
+                $query->where('stock', '>', 0);
+            } elseif ($disponibilidad === 'sin_stock') {
+                $query->where(function ($q) {
+                    $q->whereNull('stock')->orWhere('stock', '<=', 0);
+                });
+            } elseif ($disponibilidad === 'stock_bajo') {
+                $query->where('stock', '>', 0)
+                    ->whereColumn('stock', '<=', 'min_stock');
+            } else {
+                $query->where('state', $disponibilidad);
+            }
         }
         if ($is_gift) {
             $query->where('is_gift', $is_gift);
