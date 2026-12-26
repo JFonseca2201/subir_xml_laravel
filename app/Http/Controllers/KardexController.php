@@ -99,15 +99,22 @@ class KardexController extends Controller
 
             $earliestMovementsMap = [];
             if (!empty($invoiceNumbers)) {
-                $allMovementsForInvoices = FinancialMovement::whereHasMorph(
-                    'movable',
-                    ['App\Models\Finance\PaymentDistribution', 'App\Models\PaymentDistribution'],
-                    function ($q) use ($invoiceNumbers) {
-                        $q->whereHas('financeRecord', function ($subQ) use ($invoiceNumbers) {
-                            $subQ->whereIn('invoice_number', $invoiceNumbers);
-                        });
-                    }
-                )->get();
+                $allMovementsForInvoices = FinancialMovement::select(['id', 'movable_type', 'movable_id', 'entry_date'])
+                    ->with(['movable'])
+                    ->whereHasMorph(
+                        'movable',
+                        ['App\Models\Finance\PaymentDistribution', 'App\Models\PaymentDistribution'],
+                        function ($q) use ($invoiceNumbers) {
+                            $q->whereHas('financeRecord', function ($subQ) use ($invoiceNumbers) {
+                                $subQ->whereIn('invoice_number', $invoiceNumbers);
+                            });
+                        }
+                    )->get();
+
+                $allMovementsForInvoices->loadMorph('movable', [
+                    'App\Models\Finance\PaymentDistribution' => ['financeRecord:id,invoice_number'],
+                    'App\Models\PaymentDistribution' => ['financeRecord:id,invoice_number'],
+                ]);
 
                 $groupedMovements = [];
                 foreach ($allMovementsForInvoices as $m) {
@@ -930,14 +937,21 @@ class KardexController extends Controller
                 ];
             };
 
-            // Calcular Métricas y KPIs sobre el query filtrado
-            $statsQuery = clone $query;
-            $allFilteredSales = $statsQuery->get();
+            // Calcular Métricas y KPIs sobre el query filtrado usando chunkById y columnas mínimas
+            $statsQuery = (clone $query)
+                ->select(['id', 'document_number', 'total', 'payment_status', 'mileage'])
+                ->setEagerLoads([])
+                ->with([
+                    'details:id,sale_id,product_id,description,total',
+                    'details.product:id,item_type',
+                    'financeRecord:id,invoice_number,amount',
+                    'financeRecord.paymentDistributions:id,finance_record_id,amount',
+                ]);
 
             $totalFacturado = 0.0;
             $totalPagado = 0.0;
             $saldoPendiente = 0.0;
-            $totalTransacciones = $allFilteredSales->count();
+            $totalTransacciones = 0;
 
             // Calcular desglose de Repuestos vs Servicios y último kilometraje
             $totalRepuestos = 0.0;
@@ -946,26 +960,40 @@ class KardexController extends Controller
             $serviciosCount = 0;
             $maxMileage = null;
 
-            foreach ($allFilteredSales as $sale) {
-                $pInfo = $calculateSalePayment($sale);
-                $totalFacturado += (float) $sale->total;
-                $totalPagado += $pInfo['paid'];
-                $saldoPendiente += $pInfo['due'];
+            $statsQuery->chunkById(500, function ($salesChunk) use (
+                $calculateSalePayment,
+                &$totalFacturado,
+                &$totalPagado,
+                &$saldoPendiente,
+                &$totalTransacciones,
+                &$totalRepuestos,
+                &$totalServicios,
+                &$repuestosCount,
+                &$serviciosCount,
+                &$maxMileage
+            ) {
+                foreach ($salesChunk as $sale) {
+                    $totalTransacciones++;
+                    $pInfo = $calculateSalePayment($sale);
+                    $totalFacturado += (float) $sale->total;
+                    $totalPagado += $pInfo['paid'];
+                    $saldoPendiente += $pInfo['due'];
 
-                if ($sale->mileage !== null && ($maxMileage === null || (int)$sale->mileage > (int)$maxMileage)) {
-                    $maxMileage = (int) $sale->mileage;
-                }
-                foreach ($sale->details as $detail) {
-                    $isService = ($detail->product && $detail->product->item_type == 2) || (!$detail->product && (stripos($detail->description, 'servicio') !== false || stripos($detail->description, 'mano de obra') !== false || stripos($detail->description, 'alineacion') !== false || stripos($detail->description, 'balanceo') !== false));
-                    if ($isService) {
-                        $totalServicios += (float) $detail->total;
-                        $serviciosCount++;
-                    } else {
-                        $totalRepuestos += (float) $detail->total;
-                        $repuestosCount++;
+                    if ($sale->mileage !== null && ($maxMileage === null || (int) $sale->mileage > (int) $maxMileage)) {
+                        $maxMileage = (int) $sale->mileage;
+                    }
+                    foreach ($sale->details as $detail) {
+                        $isService = ($detail->product && $detail->product->item_type == 2) || (!$detail->product && (stripos($detail->description, 'servicio') !== false || stripos($detail->description, 'mano de obra') !== false || stripos($detail->description, 'alineacion') !== false || stripos($detail->description, 'balanceo') !== false));
+                        if ($isService) {
+                            $totalServicios += (float) $detail->total;
+                            $serviciosCount++;
+                        } else {
+                            $totalRepuestos += (float) $detail->total;
+                            $repuestosCount++;
+                        }
                     }
                 }
-            }
+            }, 'id');
 
             $vehicleBrands = config('vehicle_brands', []);
             $resolveBrand = function ($brandVal) use ($vehicleBrands) {
@@ -1454,7 +1482,8 @@ class KardexController extends Controller
         try {
             $search = $request->get('search', '');
 
-            $clients = \App\Models\Client\Client::withCount(['directVehicles', 'sales'])
+            $clients = \App\Models\Client\Client::select(['id', 'full_name', 'name', 'surname', 'n_document', 'phone', 'email'])
+                ->withCount(['directVehicles', 'sales'])
                 ->when($search, function ($q) use ($search) {
                     $q->where(function ($sub) use ($search) {
                         $sub->where('name', 'LIKE', "%{$search}%")
@@ -1500,7 +1529,8 @@ class KardexController extends Controller
             $search = $request->get('search', '');
             $vehicleBrands = config('vehicle_brands', []);
 
-            $vehicles = \App\Models\Vehicles\Vehicle::with(['client'])
+            $vehicles = \App\Models\Vehicles\Vehicle::select(['id', 'client_id', 'license_plate', 'brand', 'model', 'year', 'color'])
+                ->with(['client:id,full_name,name,surname,n_document,phone'])
                 ->when($search, function ($q) use ($search) {
                     $q->where(function ($sub) use ($search) {
                         $sub->where('license_plate', 'LIKE', "%{$search}%")
@@ -1628,15 +1658,22 @@ class KardexController extends Controller
 
             $earliestMovementsMap = [];
             if (!empty($invoiceNumbers)) {
-                $allMovementsForInvoices = FinancialMovement::whereHasMorph(
-                    'movable',
-                    ['App\Models\Finance\PaymentDistribution', 'App\Models\PaymentDistribution'],
-                    function ($q) use ($invoiceNumbers) {
-                        $q->whereHas('financeRecord', function ($subQ) use ($invoiceNumbers) {
-                            $subQ->whereIn('invoice_number', $invoiceNumbers);
-                        });
-                    }
-                )->get();
+                $allMovementsForInvoices = FinancialMovement::select(['id', 'movable_type', 'movable_id', 'entry_date'])
+                    ->with(['movable'])
+                    ->whereHasMorph(
+                        'movable',
+                        ['App\Models\Finance\PaymentDistribution', 'App\Models\PaymentDistribution'],
+                        function ($q) use ($invoiceNumbers) {
+                            $q->whereHas('financeRecord', function ($subQ) use ($invoiceNumbers) {
+                                $subQ->whereIn('invoice_number', $invoiceNumbers);
+                            });
+                        }
+                    )->get();
+
+                $allMovementsForInvoices->loadMorph('movable', [
+                    'App\Models\Finance\PaymentDistribution' => ['financeRecord:id,invoice_number'],
+                    'App\Models\PaymentDistribution' => ['financeRecord:id,invoice_number'],
+                ]);
 
                 $groupedMovements = [];
                 foreach ($allMovementsForInvoices as $m) {
