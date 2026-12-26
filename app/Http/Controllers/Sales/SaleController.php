@@ -199,7 +199,7 @@ class SaleController extends Controller
         ]);
 
         try {
-            $userId = auth()->id() ?? auth('sanctum')->id();
+            $userId = auth()->id() ?? auth('api')->id();
             if (!$userId) {
                 return response()->json([
                     'success' => false,
@@ -424,7 +424,7 @@ class SaleController extends Controller
                 ], 404);
             }
 
-            $userId = auth()->id() ?? auth('sanctum')->id();
+            $userId = auth()->id() ?? auth('api')->id();
             if (!$userId) {
                 return response()->json([
                     'success' => false,

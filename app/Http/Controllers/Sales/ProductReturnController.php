@@ -87,7 +87,7 @@ class ProductReturnController extends Controller
             'items.*.price' => 'required|numeric',
         ]);
 
-        $userId = auth()->id() ?? auth('sanctum')->id();
+        $userId = auth()->id() ?? auth('api')->id();
         if (!$userId) {
             return response()->json([
                 'success' => false,

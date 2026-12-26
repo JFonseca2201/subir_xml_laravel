@@ -5,6 +5,8 @@
 /public/storage
 /storage/*.key
 /storage/pail
+*.p12
+*.pem
 /vendor
 .env
 .env.backup

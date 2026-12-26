@@ -98,7 +98,7 @@ class SaleDispatchService
                 'vehicle_id' => $request->vehicle_id,
                 'work_order_id' => $request->work_order_id,
                 'work_order_number' => $linkedWorkOrder ? $linkedWorkOrder->number : ($request->work_order_number ?? ($request->work_order_id ? WorkOrder::find($request->work_order_id)?->number : null)),
-                'user_id' => $request->user_id ?? auth('api')->id() ?? auth('sanctum')->id() ?? auth()->id() ?? \App\Models\User::value('id'),
+                'user_id' => $request->user_id ?? auth('api')->id() ?? auth()->id() ?? \App\Models\User::value('id'),
                 'mileage' => $request->mileage,
                 'service_date' => $request->service_date ?? now()->format('Y-m-d'),
                 'subtotal' => $request->subtotal,

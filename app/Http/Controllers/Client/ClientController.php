@@ -229,7 +229,7 @@ class ClientController extends Controller
             ], 422);
         }
 
-        $authUser = auth('api')->user() ?? auth('sanctum')->user() ?? auth()->user();
+        $authUser = auth('api')->user() ?? auth()->user();
         $userId = $authUser?->id;
         if ($request->filled('user_id') && $authUser && ($authUser->hasRole('Administrador') || $authUser->can('manage_users'))) {
             $userId = (int) $request->get('user_id');
@@ -415,7 +415,7 @@ class ClientController extends Controller
             ], 422);
         }
 
-        $authUser = auth('api')->user() ?? auth('sanctum')->user() ?? auth()->user();
+        $authUser = auth('api')->user() ?? auth()->user();
 
         $client->update([
             'name' => $name,

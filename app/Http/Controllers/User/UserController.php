@@ -123,7 +123,7 @@ class UserController extends Controller
                 $data['avatar'] = $path;
             }
 
-            $currentUser = auth()->user() ?? auth('sanctum')->user() ?? auth('api')->user();
+            $currentUser = auth()->user() ?? auth('api')->user();
             if ($currentUser && !$currentUser->hasRole('Administrador') && !$currentUser->can('edit_roles')) {
                 $adminRole = Role::where('name', 'Administrador')->first();
                 if ($adminRole && (string)$role_id === (string)$adminRole->id) {
@@ -282,7 +282,7 @@ class UserController extends Controller
             }
 
             if (!empty($request->role_id)) {
-                $currentUser = auth()->user() ?? auth('sanctum')->user() ?? auth('api')->user();
+                $currentUser = auth()->user() ?? auth('api')->user();
                 $canChangeRole = $currentUser && ($currentUser->hasRole('Administrador') || $currentUser->can('edit_roles'));
                 if ($canChangeRole) {
                     $data['role_id'] = $request->role_id;
