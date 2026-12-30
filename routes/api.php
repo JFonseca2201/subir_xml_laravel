@@ -60,7 +60,9 @@ Route::group(
         /* 'middleware' => ['auth:api', 'permission:publish articles'], */
     ],
     function ($router) {
-        Route::post('/register', [AuthController::class, 'register'])->name('register');
+        Route::post('/register', [AuthController::class, 'register'])
+            ->middleware('auth:api')
+            ->name('register');
         Route::post('/login', [AuthController::class, 'login'])->name('login');
         Route::post('/logout', [AuthController::class, 'logout'])
             ->middleware('auth:api')
@@ -398,10 +400,10 @@ Route::group(
         Route::post('orders/{order}/generate-invoice', [InvoiceFileController::class, 'storeAndGenerate']);
 
         Route::post('products/import-excel', [ProductController::class, 'import_excel']);
+
+        // ============= REPORTES Y DESCARGAS DE PRODUCTOS ==========
+        Route::get('products-excel', [ProductController::class, 'download_excel']);
+        Route::get('products-pdf', [ProductController::class, 'download_pdf']);
+        Route::get('distributor-catalog-pdf/{id}/file', [DistributorCatalogPdfController::class, 'viewFile']);
     }
 );
-
-// ============= REPORTES Y DESCARGAS PÚBLICAS / DIRECTAS DE PRODUCTOS ==========
-Route::get('products-excel', [ProductController::class, 'download_excel']);
-Route::get('products-pdf', [ProductController::class, 'download_pdf']);
-Route::get('distributor-catalog-pdf/{id}/file', [DistributorCatalogPdfController::class, 'viewFile']);
