@@ -46,30 +46,34 @@ class KardexController extends Controller
                     $q->where('description', 'LIKE', '%' . $search . '%')
                         ->orWhere(function ($subQuery) use ($search) {
                             $subQuery->whereHasMorph('movable', ['App\Models\Sales\Sale', 'App\Models\Sale\Sale'], function ($saleQuery) use ($search) {
-                                $saleQuery->whereHas('details', function ($detailQuery) use ($search) {
-                                    $detailQuery->where('description', 'LIKE', '%' . $search . '%')
-                                        ->orWhereHas('product', function ($prodQuery) use ($search) {
-                                            $prodQuery->where('sku', 'LIKE', '%' . $search . '%')
-                                                ->orWhere('code_aux', 'LIKE', '%' . $search . '%')
-                                                ->orWhere('description', 'LIKE', '%' . $search . '%');
-                                        });
-                                });
+                                $saleQuery->where('document_number', 'LIKE', '%' . $search . '%')
+                                    ->orWhere('work_order_number', 'LIKE', '%' . $search . '%')
+                                    ->orWhereHas('details', function ($detailQuery) use ($search) {
+                                        $detailQuery->where('description', 'LIKE', '%' . $search . '%')
+                                            ->orWhereHas('product', function ($prodQuery) use ($search) {
+                                                $prodQuery->where('sku', 'LIKE', '%' . $search . '%')
+                                                    ->orWhere('code_aux', 'LIKE', '%' . $search . '%')
+                                                    ->orWhere('description', 'LIKE', '%' . $search . '%');
+                                            });
+                                    });
                             });
                         })
                         ->orWhere(function ($subQuery) use ($search) {
                             $subQuery->whereHasMorph('movable', ['App\Models\Finance\PaymentDistribution', 'App\Models\PaymentDistribution'], function ($distQuery) use ($search) {
-                                $distQuery->whereHas('financeRecord', function ($recordQuery) use ($search) {
-                                    $recordQuery->whereIn('invoice_number', function ($invoiceQuery) use ($search) {
-                                        $invoiceQuery->select('invoice_number')
-                                            ->from('invoices')
-                                            ->whereIn('id', function ($itemSubQuery) use ($search) {
-                                                $itemSubQuery->select('invoice_id')
-                                                    ->from('invoice_items')
-                                                    ->where('description', 'LIKE', '%' . $search . '%')
-                                                    ->orWhere('code', 'LIKE', '%' . $search . '%');
+                                $distQuery->where('voucher_number', 'LIKE', '%' . $search . '%')
+                                    ->orWhereHas('financeRecord', function ($recordQuery) use ($search) {
+                                        $recordQuery->where('invoice_number', 'LIKE', '%' . $search . '%')
+                                            ->orWhereIn('invoice_number', function ($invoiceQuery) use ($search) {
+                                                $invoiceQuery->select('invoice_number')
+                                                    ->from('invoices')
+                                                    ->whereIn('id', function ($itemSubQuery) use ($search) {
+                                                        $itemSubQuery->select('invoice_id')
+                                                            ->from('invoice_items')
+                                                            ->where('description', 'LIKE', '%' . $search . '%')
+                                                            ->orWhere('code', 'LIKE', '%' . $search . '%');
+                                                    });
                                             });
                                     });
-                                });
                             });
                         });
                 });
@@ -167,6 +171,8 @@ class KardexController extends Controller
                         foreach ($sale->details as $detail) {
                             if ($search) {
                                 $matchesSearch = stripos($detail->description, $search) !== false ||
+                                    stripos((string) ($sale->document_number ?? ''), $search) !== false ||
+                                    stripos((string) ($sale->work_order_number ?? ''), $search) !== false ||
                                     ($detail->product && (
                                         stripos($detail->product->sku, $search) !== false ||
                                         stripos($detail->product->code_aux, $search) !== false ||
@@ -183,6 +189,9 @@ class KardexController extends Controller
                                 $codigo = $detail->product->sku ?: $detail->product->code_aux;
                             }
                             $concepto = $codigo ?: 'VENTA';
+                            $saleComprobante = $this->resolveMovementComprobante($movimiento, [
+                                'sale' => $sale,
+                            ]);
 
                             $movimientosFormateados[] = [
                                 'id' => $movimiento->id . '_sale_detail_' . $detail->id,
@@ -191,6 +200,7 @@ class KardexController extends Controller
                                 'movimiento_tipo' => 'entrada',
                                 'concepto_tipo' => 'venta_producto',
                                 'concepto' => $concepto,
+                                'comprobante' => $saleComprobante,
                                 'codigo_aux' => $detail->product ? $detail->product->code_aux : null,
                                 'producto' => [
                                     'id' => $detail->product_id,
@@ -245,7 +255,8 @@ class KardexController extends Controller
                                 foreach ($invoice->invoice_items as $item) {
                                     if ($search) {
                                         $matchesSearch = stripos($item->description, $search) !== false ||
-                                            stripos($item->code, $search) !== false;
+                                            stripos($item->code, $search) !== false ||
+                                            stripos((string) $invoiceNumber, $search) !== false;
                                         $matchesGeneral = stripos($movimiento->description, $search) !== false;
                                         if (!$matchesSearch && !$matchesGeneral) {
                                             continue;
@@ -259,6 +270,11 @@ class KardexController extends Controller
                                     $codigoAux = $product ? $product->code_aux : null;
 
                                     $scaledAmount = (float) ($item->total * $scaleFactor);
+                                    $invoiceComprobante = $this->resolveMovementComprobante($movimiento, [
+                                        'invoice' => $invoice,
+                                        'invoice_number' => $invoiceNumber,
+                                        'distribution' => $distribution,
+                                    ]);
 
                                     $movimientosFormateados[] = [
                                         'id' => $movimiento->id . '_invoice_item_' . $item->id,
@@ -267,6 +283,7 @@ class KardexController extends Controller
                                         'movimiento_tipo' => 'salida',
                                         'concepto_tipo' => 'compra_inventario',
                                         'concepto' => $concepto,
+                                        'comprobante' => $invoiceComprobante,
                                         'codigo_aux' => $codigoAux,
                                         'producto' => [
                                             'id' => $product ? $product->id : null,
@@ -306,6 +323,16 @@ class KardexController extends Controller
                             }
 
                             // Egresos subsecuentes únicamente como abono financiero
+                            $paymentInvoice = $invoiceNumber
+                                ? \App\Models\Invoice\Invoice::select(['id', 'invoice_number', 'document_type'])->where('invoice_number', $invoiceNumber)->first()
+                                : null;
+                            $paymentComprobante = $this->resolveMovementComprobante($movimiento, [
+                                'invoice' => $paymentInvoice,
+                                'invoice_number' => $invoiceNumber,
+                                'distribution' => $distribution,
+                                'tipo_override' => 'Pago Compra',
+                            ]);
+
                             $movimientosFormateados[] = [
                                 'id' => $movimiento->id . '_financial_payment',
                                 'fecha' => $movimiento->entry_date->format('Y-m-d'),
@@ -313,6 +340,7 @@ class KardexController extends Controller
                                 'movimiento_tipo' => 'salida',
                                 'concepto_tipo' => 'gasto_general',
                                 'concepto' => 'PAGO COMPRA',
+                                'comprobante' => $paymentComprobante,
                                 'codigo_aux' => null,
                                 'producto' => null,
                                 'servicio' => null,
@@ -353,6 +381,10 @@ class KardexController extends Controller
                         $toAccountName = $toAccount ? $toAccount->name : 'Cuenta Destino';
                     }
 
+                    $transferComprobante = $this->resolveMovementComprobante($movimiento, [
+                        'tipo_override' => 'Transferencia',
+                    ]);
+
                     // 1. Salida (Gasto) - From Account
                     $movimientosFormateados[] = [
                         'id' => $movimiento->id . '_out',
@@ -361,6 +393,7 @@ class KardexController extends Controller
                         'movimiento_tipo' => 'salida',
                         'concepto_tipo' => 'transferencia',
                         'concepto' => 'TRANSFERENCIA (SALIDA)',
+                        'comprobante' => $transferComprobante,
                         'codigo_aux' => null,
                         'producto' => null,
                         'servicio' => null,
@@ -391,6 +424,7 @@ class KardexController extends Controller
                         'movimiento_tipo' => 'entrada',
                         'concepto_tipo' => 'transferencia',
                         'concepto' => 'TRANSFERENCIA (INGRESO)',
+                        'comprobante' => $transferComprobante,
                         'codigo_aux' => null,
                         'producto' => null,
                         'servicio' => null,
@@ -423,6 +457,7 @@ class KardexController extends Controller
                     'movimiento_tipo' => $movimiento->type === 'income' ? 'entrada' : 'salida',
                     'concepto_tipo' => $conceptoTipo,
                     'concepto' => $concepto,
+                    'comprobante' => $this->resolveMovementComprobante($movimiento),
                     'codigo_aux' => null,
                     'producto' => null,
                     'servicio' => null,
@@ -731,6 +766,122 @@ class KardexController extends Controller
             12 => 'Diciembre'
         ];
         return $months[$monthNum] ?? '';
+    }
+
+    /**
+     * Resolver la información de comprobante asociada a cada movimiento del Kardex General.
+     */
+    private function resolveMovementComprobante(FinancialMovement $movimiento, array $context = []): array
+    {
+        $meta = is_array($movimiento->metadata) ? $movimiento->metadata : [];
+        $movable = $movimiento->movable;
+
+        // 1. Venta (Factura / Nota de Venta / Cotización)
+        if (!empty($context['sale'])) {
+            $sale = $context['sale'];
+            $docType = strtolower((string) ($sale->document_type ?? 'sale_note'));
+            $tipo = $docType === 'invoice'
+                ? 'Factura'
+                : ($docType === 'quote' ? 'Cotización' : 'Nota Venta');
+
+            return [
+                'tipo' => $tipo,
+                'document_type' => $docType,
+                'numero' => $sale->document_number ?: (string) $sale->id,
+                'work_order_number' => $sale->work_order_number ?: null,
+                'voucher' => $meta['voucher_number'] ?? null,
+                'sale_id' => $sale->id,
+                'invoice_id' => null,
+                'movement_id' => $movimiento->id,
+            ];
+        }
+
+        // 2. Compra / Pago de Factura de Proveedor
+        if (!empty($context['invoice']) || !empty($context['invoice_number'])) {
+            $invoice = $context['invoice'] ?? null;
+            $dist = $context['distribution'] ?? null;
+            $invDocType = strtolower((string) ($invoice->document_type ?? 'invoice'));
+            $tipo = $context['tipo_override'] ?? ($invDocType === 'sale_note' ? 'Nota Compra' : 'Factura Compra');
+            $numero = $context['invoice_number'] ?? ($invoice->invoice_number ?? null);
+            $voucher = $dist->voucher_number ?? ($dist->financeRecord->voucher_number ?? ($meta['voucher_number'] ?? null));
+
+            return [
+                'tipo' => $tipo,
+                'document_type' => $invDocType,
+                'numero' => $numero ?: ('MOV-' . str_pad((string) $movimiento->id, 4, '0', STR_PAD_LEFT)),
+                'work_order_number' => null,
+                'voucher' => $voucher ?: null,
+                'sale_id' => null,
+                'invoice_id' => $invoice ? $invoice->id : null,
+                'movement_id' => $movimiento->id,
+            ];
+        }
+
+        // 3. Otros movimientos financieros (Transferencias, Aportes, Nómina, Adelantos, Devoluciones, Gastos)
+        $tipoMap = [
+            'App\Models\Finance\InternalTransfer' => 'Transferencia',
+            'App\Models\Partner\PartnerContribution' => 'Aporte Capital',
+            'App\Models\PartnerContribution' => 'Aporte Capital',
+            'App\Models\Partner\AporteCapital' => 'Aporte Capital',
+            'App\Models\AporteCapital' => 'Aporte Capital',
+            'App\Models\Employee\EmployeePayment' => 'Pago Nómina',
+            'App\Models\EmployeePayment' => 'Pago Nómina',
+            'App\Models\Employee\EmployeeAdvance' => 'Adelanto',
+            'App\Models\EmployeeAdvance' => 'Adelanto',
+            'App\Models\Employee\EmployeeExpense' => 'Gasto Emp.',
+            'App\Models\EmployeeExpense' => 'Gasto Emp.',
+            'App\Models\WorkOrder\WorkOrderAdvance' => 'Abono OT',
+            'App\Models\Sales\ProductReturn' => 'Devolución',
+            'App\Models\ProductReturn' => 'Devolución',
+            'App\Models\Sales\CreditNote' => 'Nota Crédito',
+            'App\Models\Finance\FinanceRecord' => $movimiento->type === 'income' ? 'Ingreso' : 'Egreso',
+            'App\Models\FinanceRecord' => $movimiento->type === 'income' ? 'Ingreso' : 'Egreso',
+        ];
+
+        $tipo = $context['tipo_override'] ?? ($tipoMap[$movimiento->movable_type] ?? ($movimiento->type === 'income' ? 'Ingreso' : 'Egreso'));
+
+        $numero = null;
+        if ($movable) {
+            foreach (['document_number', 'invoice_number', 'return_number', 'receipt_number', 'reference_number', 'voucher_number', 'code', 'reference'] as $field) {
+                if (!empty($movable->{$field})) {
+                    $numero = trim((string) $movable->{$field});
+                    break;
+                }
+            }
+        }
+        if (!$numero) {
+            foreach (['document_number', 'invoice_number', 'receipt_number', 'voucher_number', 'comprobante', 'reference_number', 'reference'] as $field) {
+                if (!empty($meta[$field])) {
+                    $numero = trim((string) $meta[$field]);
+                    break;
+                }
+            }
+        }
+        if (!$numero && preg_match('/(?:fact(?:ura)?|comp(?:robante)?|recibo|nv|nc|dev|ot)[\s#:\.\-]*([A-Z0-9\-]{3,})/i', (string) ($movimiento->description ?? ''), $m)) {
+            $numero = strtoupper(trim($m[1]));
+        }
+        if (!$numero) {
+            $prefix = $tipo === 'Transferencia' ? 'TRF-' : 'MOV-';
+            $numero = $prefix . str_pad((string) ($movimiento->movable_id ?: $movimiento->id), 4, '0', STR_PAD_LEFT);
+        }
+
+        $voucher = null;
+        if ($movable && !empty($movable->voucher_number) && (string) $movable->voucher_number !== (string) $numero) {
+            $voucher = trim((string) $movable->voucher_number);
+        } elseif (!empty($meta['voucher_number']) && (string) $meta['voucher_number'] !== (string) $numero) {
+            $voucher = trim((string) $meta['voucher_number']);
+        }
+
+        return [
+            'tipo' => $tipo,
+            'document_type' => null,
+            'numero' => $numero,
+            'work_order_number' => ($movable && !empty($movable->work_order_number)) ? (string) $movable->work_order_number : ($meta['work_order_number'] ?? null),
+            'voucher' => $voucher,
+            'sale_id' => null,
+            'invoice_id' => null,
+            'movement_id' => $movimiento->id,
+        ];
     }
 
     /**
@@ -1608,30 +1759,34 @@ class KardexController extends Controller
                     $q->where('description', 'LIKE', '%' . $search . '%')
                         ->orWhere(function ($subQuery) use ($search) {
                             $subQuery->whereHasMorph('movable', ['App\Models\Sales\Sale', 'App\Models\Sale\Sale'], function ($saleQuery) use ($search) {
-                                $saleQuery->whereHas('details', function ($detailQuery) use ($search) {
-                                    $detailQuery->where('description', 'LIKE', '%' . $search . '%')
-                                        ->orWhereHas('product', function ($prodQuery) use ($search) {
-                                            $prodQuery->where('sku', 'LIKE', '%' . $search . '%')
-                                                ->orWhere('code_aux', 'LIKE', '%' . $search . '%')
-                                                ->orWhere('description', 'LIKE', '%' . $search . '%');
-                                        });
-                                });
+                                $saleQuery->where('document_number', 'LIKE', '%' . $search . '%')
+                                    ->orWhere('work_order_number', 'LIKE', '%' . $search . '%')
+                                    ->orWhereHas('details', function ($detailQuery) use ($search) {
+                                        $detailQuery->where('description', 'LIKE', '%' . $search . '%')
+                                            ->orWhereHas('product', function ($prodQuery) use ($search) {
+                                                $prodQuery->where('sku', 'LIKE', '%' . $search . '%')
+                                                    ->orWhere('code_aux', 'LIKE', '%' . $search . '%')
+                                                    ->orWhere('description', 'LIKE', '%' . $search . '%');
+                                            });
+                                    });
                             });
                         })
                         ->orWhere(function ($subQuery) use ($search) {
                             $subQuery->whereHasMorph('movable', ['App\Models\Finance\PaymentDistribution', 'App\Models\PaymentDistribution'], function ($distQuery) use ($search) {
-                                $distQuery->whereHas('financeRecord', function ($recordQuery) use ($search) {
-                                    $recordQuery->whereIn('invoice_number', function ($invoiceQuery) use ($search) {
-                                        $invoiceQuery->select('invoice_number')
-                                            ->from('invoices')
-                                            ->whereIn('id', function ($itemSubQuery) use ($search) {
-                                                $itemSubQuery->select('invoice_id')
-                                                    ->from('invoice_items')
-                                                    ->where('description', 'LIKE', '%' . $search . '%')
-                                                    ->orWhere('code', 'LIKE', '%' . $search . '%');
+                                $distQuery->where('voucher_number', 'LIKE', '%' . $search . '%')
+                                    ->orWhereHas('financeRecord', function ($recordQuery) use ($search) {
+                                        $recordQuery->where('invoice_number', 'LIKE', '%' . $search . '%')
+                                            ->orWhereIn('invoice_number', function ($invoiceQuery) use ($search) {
+                                                $invoiceQuery->select('invoice_number')
+                                                    ->from('invoices')
+                                                    ->whereIn('id', function ($itemSubQuery) use ($search) {
+                                                        $itemSubQuery->select('invoice_id')
+                                                            ->from('invoice_items')
+                                                            ->where('description', 'LIKE', '%' . $search . '%')
+                                                            ->orWhere('code', 'LIKE', '%' . $search . '%');
+                                                    });
                                             });
                                     });
-                                });
                             });
                         });
                 });
