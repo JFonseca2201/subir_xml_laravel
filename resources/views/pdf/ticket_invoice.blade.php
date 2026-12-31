@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Factura Ticket - {{ $sale->document_number }}</title>
+    <title>{{ in_array($sale->document_type, ['sale_note', 'note'], true) ? 'Nota de Venta' : ($sale->document_type === 'quote' ? 'Cotización' : 'Factura Ticket') }} - {{ $sale->document_number }}</title>
     <style>
         @page {
             size: A4 portrait; /* Hoja A4 en vertical */
@@ -537,12 +537,13 @@
     }
 
     // Cálculos de Totales
+    $isSaleNote = in_array($sale->document_type, ['sale_note', 'note'], true);
     $subtotal = (float)($sale->subtotal ?? 0);
     $subtotal0 = (float)($sale->subtotal_iva_0 ?? 0);
     $subtotal15 = (float)($sale->subtotal_iva_15 ?? 0);
-    $taxAmount = (float)($sale->tax_amount ?? 0);
+    $taxAmount = $isSaleNote ? 0.00 : (float)($sale->tax_amount ?? 0);
     $totalAmount = (float)($sale->total ?? 0);
-    
+
     // Descuentos totales sumados
     $totalDiscount = 0.00;
     foreach ($sale->details as $d) {
@@ -550,6 +551,10 @@
     }
     if ($totalDiscount == 0 && (float)$sale->discount_amount > 0) {
         $totalDiscount = (float)$sale->discount_amount;
+    }
+    $saleNoteSubtotal = $sale->details->sum(fn($d) => (float)$d->price * (float)$d->quantity);
+    if ($saleNoteSubtotal <= 0) {
+        $saleNoteSubtotal = $totalAmount + $totalDiscount;
     }
 
     // Clave de acceso
@@ -568,7 +573,7 @@
 <!-- Barra de control en pantalla -->
 <div class="no-print-toolbar">
     <button class="no-print-btn" onclick="window.print()">
-        🖨️ Imprimir Factura
+        🖨️ Imprimir {{ $isSaleNote ? 'Nota de Venta' : ($sale->document_type === 'quote' ? 'Cotización' : 'Factura') }}
     </button>
     <button class="no-print-btn btn-close" onclick="window.close()">
         ✕ Cerrar
@@ -609,7 +614,7 @@
             <!-- Datos Factura & Pagos -->
             <td class="doc-header-col">
                 <div class="doc-title-row">
-                    <span class="doc-type-title">{{ $sale->document_type === 'quote' ? 'Cotización No.' : ($sale->document_type === 'note' ? 'Nota Venta No.' : 'Factura No.') }}</span>
+                    <span class="doc-type-title">{{ $sale->document_type === 'quote' ? 'Cotización No.' : ($isSaleNote ? 'Nota Venta No.' : 'Factura No.') }}</span>
                     <span class="doc-number">{{ $formattedDocNumber }}</span>
                 </div>
                 <div class="branch-tag">SUCURSAL: {{ $branchTag }}</div>
@@ -622,12 +627,12 @@
                         <div class="payment-val">{{ number_format($efeAmount, 2) }}</div>
                     </div>
                     <div class="payment-row">
-                        <div class="payment-lbl-left">AMBIENTE: {{ ($sucursal->ambiente == '2' || config('sri.ambiente') == '2') ? 'PRODUCCIÓN' : 'PRUEBAS' }}</div>
+                        <div class="payment-lbl-left">{{ $isSaleNote ? 'CONTROL INTERNO' : 'AMBIENTE: ' . (($sucursal->ambiente == '2' || config('sri.ambiente') == '2') ? 'PRODUCCIÓN' : 'PRUEBAS') }}</div>
                         <div class="payment-lbl">TRA</div>
                         <div class="payment-val">{{ number_format($traAmount, 2) }}</div>
                     </div>
                     <div class="payment-row">
-                        <div class="payment-lbl-left">EMISIÓN: NORMAL</div>
+                        <div class="payment-lbl-left">{{ $isSaleNote ? 'NO GRAVA IVA' : 'EMISIÓN: NORMAL' }}</div>
                         <div class="payment-lbl">TAR</div>
                         <div class="payment-val">{{ number_format($tarAmount, 2) }}</div>
                     </div>
@@ -643,8 +648,12 @@
 
     <!-- ─── 2. AUTORIZACIÓN & CLAVE DE ACCESO ─── -->
     <div class="auth-bar">
-        <div><span class="auth-label">AUTORIZACIÓN:</span> &nbsp;{{ $claveAcceso ?: 'PENDIENTE DE AUTORIZACIÓN' }}</div>
-        <div><span class="auth-label">CLAVE DE ACCESO:</span> {{ $claveAcceso }}</div>
+        @if($isSaleNote)
+            <div><span class="auth-label">COMPROBANTE:</span> NOTA DE VENTA INTERNA — NO AUTORIZADA POR EL SRI / NO GRAVA IVA</div>
+        @else
+            <div><span class="auth-label">AUTORIZACIÓN:</span> &nbsp;{{ $claveAcceso ?: 'PENDIENTE DE AUTORIZACIÓN' }}</div>
+            <div><span class="auth-label">CLAVE DE ACCESO:</span> {{ $claveAcceso }}</div>
+        @endif
     </div>
 
     <!-- ─── 3. DATOS DEL CLIENTE Y VENTA ─── -->
@@ -761,9 +770,23 @@
             <!-- Espacio Central Libre (para colocar sello físico) -->
             <td class="footer-center-col"></td>
 
-            <!-- Columna Derecha: Totales SRI -->
+            <!-- Columna Derecha: Totales -->
             <td class="footer-totals-col">
                 <table class="totals-table">
+                    @if($isSaleNote)
+                    <tr>
+                        <td class="tot-label">SUB TOTAL:</td>
+                        <td class="tot-value">{{ number_format($saleNoteSubtotal, 2) }}</td>
+                    </tr>
+                    <tr>
+                        <td class="tot-label">DESCUENTOS:</td>
+                        <td class="tot-value">{{ number_format($totalDiscount, 2) }}</td>
+                    </tr>
+                    <tr>
+                        <td class="tot-grand-label">VALOR TOTAL:</td>
+                        <td class="tot-grand-value">{{ number_format(max(0, $saleNoteSubtotal - $totalDiscount), 2) }}</td>
+                    </tr>
+                    @else
                     <tr>
                         <td class="tot-label">SUB TOTAL:</td>
                         <td class="tot-value">{{ number_format($subtotal, 2) }}</td>
@@ -784,6 +807,7 @@
                         <td class="tot-grand-label">VALOR TOTAL SRI:</td>
                         <td class="tot-grand-value">{{ number_format($totalAmount, 2) }}</td>
                     </tr>
+                    @endif
                 </table>
             </td>
         </tr>
@@ -791,7 +815,7 @@
 
     <!-- Marca de agua vertical en el borde derecho -->
     <div class="lateral-watermark">
-        SISTEMA POS &amp; FACTURACIÓN ELECTRÓNICA SRI / 1x1 COPIA (V) / {{ $formattedDocNumber }}
+        {{ $isSaleNote ? 'COMPROBANTE INTERNO - NOTA DE VENTA (NO GRAVA IVA)' : 'SISTEMA POS & FACTURACIÓN ELECTRÓNICA SRI' }} / 1x1 COPIA (V) / {{ $formattedDocNumber }}
     </div>
 </div>
 

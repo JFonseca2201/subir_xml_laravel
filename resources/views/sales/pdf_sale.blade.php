@@ -927,7 +927,8 @@
     ? $sale->service_date->format('d/m/Y')
     : ($sale->created_at ? $sale->created_at->format('d/m/Y') : now()->format('d/m/Y'));
 
-    $isAutorizada = in_array(strtoupper($sale->sri_status ?? ''), ['AUTORIZADA', 'AUTORIZADO']);
+    $isSaleNote = in_array($sale->document_type, ['sale_note', 'note'], true);
+    $isAutorizada = !$isSaleNote && in_array(strtoupper($sale->sri_status ?? ''), ['AUTORIZADA', 'AUTORIZADO']);
     $numeroAutorizacion = $autorizacion['numeroAutorizacion']
     ?? (!empty($sale->sri_access_key) ? $sale->sri_access_key : null);
     if (empty($numeroAutorizacion)) {
@@ -1114,6 +1115,28 @@
                                 <span class="doc-num-value">{{ $numeroFormateado }}</span>
                             </div>
 
+                            @if($isSaleNote)
+                            <table class="fiscal-meta-table">
+                                <tr>
+                                    <td class="meta-label">FECHA DE EMISIÓN:</td>
+                                    <td class="meta-val">{{ $fechaEmision }}</td>
+                                </tr>
+                                <tr>
+                                    <td class="meta-label">TIPO DE COMPROBANTE:</td>
+                                    <td class="meta-val">CONTROL INTERNO</td>
+                                </tr>
+                                <tr>
+                                    <td class="meta-label">IMPUESTO (IVA):</td>
+                                    <td class="meta-val">NO GRAVA IVA</td>
+                                </tr>
+                            </table>
+
+                            <div class="access-key-container">
+                                <div class="access-key-empty">
+                                    DOCUMENTO INTERNO — NO AUTORIZADO POR EL SRI<br>NO GRAVA IVA
+                                </div>
+                            </div>
+                            @else
                             {{-- NUMERO DE AUTORIZACION --}}
                             <div class="auth-label">NÚMERO DE AUTORIZACIÓN</div>
                             <div class="auth-number">{{ $numeroAutorizacion }}</div>
@@ -1145,6 +1168,7 @@
                                 <div class="access-key-empty">DOCUMENTO SIN CLAVE DE ACCESO</div>
                                 @endif
                             </div>
+                            @endif
                         </div>
                     </td>
                 </tr>
@@ -1246,7 +1270,9 @@
 
             @php
             $hasAnyDiscount = $sale->details->some(fn($d) => ($d->discount ?? 0) > 0);
-            $descWidth = $hasAnyDiscount ? '41%' : '48%';
+            $descWidth = $isSaleNote
+                ? ($hasAnyDiscount ? '49%' : '56%')
+                : ($hasAnyDiscount ? '41%' : '48%');
             @endphp
             <table class="line-items-container">
                 <thead>
@@ -1254,6 +1280,14 @@
                         <th class="th-code">Código</th>
                         <th class="th-desc" style="width: {{ $descWidth }};">Descripción</th>
                         <th class="th-qty center">Cant.</th>
+                        @if($isSaleNote)
+                        <th class="th-price right">P. Unit.</th>
+                        <th class="th-price right">Subtotal</th>
+                        @if($hasAnyDiscount)
+                        <th class="th-discount right">Desc.</th>
+                        @endif
+                        <th class="th-total right">Total</th>
+                        @else
                         <th class="th-price right">
                             P. Unit.<br><span class="th-subtext">(Sin IVA)</span>
                         </th>
@@ -1269,23 +1303,39 @@
                         <th class="th-total right">
                             Total<br><span class="th-subtext">(Con IVA)</span>
                         </th>
+                        @endif
                     </tr>
                 </thead>
                 <tbody>
                     @foreach ($sale->details as $detail)
                     @php
-                    $unitPriceSinIva = $detail->price / 1.15;
-                    $subtotalItemSinIva = $unitPriceSinIva * $detail->quantity;
-                    $discountSinIva = ($detail->discount ?? 0) / 1.15;
-                    $subtotalNetoSinIva = $subtotalItemSinIva - $discountSinIva;
-                    $ivaItem = $subtotalNetoSinIva * 0.15;
-                    $totalItemConIva = ($detail->price * $detail->quantity) - ($detail->discount ?? 0);
                     $productCode = $detail->product?->sku ?: ($detail->product_id ? str_pad($detail->product_id, 4, '0', STR_PAD_LEFT) : '-');
+                    if ($isSaleNote) {
+                        $unitPriceDisplay = (float) $detail->price;
+                        $subtotalItemDisplay = $unitPriceDisplay * (float) $detail->quantity;
+                        $discountDisplay = (float) ($detail->discount ?? 0);
+                        $totalItemDisplay = max(0, $subtotalItemDisplay - $discountDisplay);
+                    } else {
+                        $unitPriceSinIva = $detail->price / 1.15;
+                        $subtotalItemSinIva = $unitPriceSinIva * $detail->quantity;
+                        $discountSinIva = ($detail->discount ?? 0) / 1.15;
+                        $subtotalNetoSinIva = $subtotalItemSinIva - $discountSinIva;
+                        $ivaItem = $subtotalNetoSinIva * 0.15;
+                        $totalItemConIva = ($detail->price * $detail->quantity) - ($detail->discount ?? 0);
+                    }
                     @endphp
                     <tr>
                         <td class="td-code">{{ $productCode }}</td>
                         <td class="td-desc">{{ $detail->description }}</td>
                         <td class="td-qty center">{{ $detail->quantity }}</td>
+                        @if($isSaleNote)
+                        <td class="td-price right">${{ number_format($unitPriceDisplay, 2) }}</td>
+                        <td class="td-price right">${{ number_format($subtotalItemDisplay, 2) }}</td>
+                        @if($hasAnyDiscount)
+                        <td class="td-discount right">${{ number_format($discountDisplay, 2) }}</td>
+                        @endif
+                        <td class="td-total right bold">${{ number_format($totalItemDisplay, 2) }}</td>
+                        @else
                         <td class="td-price right">${{ number_format($unitPriceSinIva, 2) }}</td>
                         <td class="td-price right">${{ number_format($subtotalItemSinIva, 2) }}</td>
                         @if($hasAnyDiscount)
@@ -1293,6 +1343,7 @@
                         @endif
                         <td class="td-tax right">${{ number_format($ivaItem, 2) }}</td>
                         <td class="td-total right bold">${{ number_format($totalItemConIva, 2) }}</td>
+                        @endif
                     </tr>
                     @endforeach
                 </tbody>
@@ -1459,8 +1510,33 @@
                     {{-- ESPACIADOR CENTRAL --}}
                     <td class="bottom-spacer-col"></td>
 
-                    {{-- TOTALES OFICIALES SRI --}}
+                    {{-- TOTALES --}}
                     <td class="bottom-right-col">
+                        @if($isSaleNote)
+                        @php
+                        $snGrossSubtotal = $sale->details->sum(function ($item) {
+                            return (float) $item->price * (float) $item->quantity;
+                        });
+                        $snTotalDiscount = $sale->details->sum(function ($item) {
+                            return (float) ($item->discount ?? 0);
+                        });
+                        $snTotal = max(0, $snGrossSubtotal - $snTotalDiscount);
+                        @endphp
+                        <table class="totals-table">
+                            <tr>
+                                <td class="tot-label">Subtotal</td>
+                                <td class="tot-val">${{ number_format($snGrossSubtotal, 2) }}</td>
+                            </tr>
+                            <tr>
+                                <td class="tot-label">Total Descuento</td>
+                                <td class="tot-val">${{ number_format($snTotalDiscount, 2) }}</td>
+                            </tr>
+                            <tr class="tot-highlight">
+                                <td class="tot-label">VALOR TOTAL</td>
+                                <td class="tot-val">${{ number_format($snTotal, 2) }}</td>
+                            </tr>
+                        </table>
+                        @else
                         @php
                         $calculatedGrossSubtotal = $sale->details->sum(function ($item) {
                         return $item->quantity * ($item->price / 1.15);
@@ -1512,6 +1588,7 @@
                                 <td class="tot-val">${{ number_format($calculatedTotal, 2) }}</td>
                             </tr>
                         </table>
+                        @endif
                     </td>
                 </tr>
             </table>
@@ -1521,8 +1598,12 @@
                 <table class="footer-table">
                     <tr>
                         <td class="footer-legal">
+                            @if($isSaleNote)
+                            Este documento corresponde a una Nota de Venta de control interno. No constituye un comprobante electrónico autorizado por el SRI ni grava IVA.
+                            @else
                             Este documento es una representación impresa de un Comprobante Electrónico (RIDE) de acuerdo al Art. 21 del Reglamento de Comprobantes de Venta y Retención.<br>
                             Para consultar la validez del comprobante, ingrese a <strong>https://sri.gob.ec</strong>.
+                            @endif
                         </td>
                         <td style="width: 20%; text-align: right; vertical-align: middle;">
                         </td>

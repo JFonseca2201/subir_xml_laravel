@@ -131,7 +131,7 @@ class SalePdfService
             return view('pdf.ticket_invoice', compact('sale', 'sucursal', 'autorizacion'));
         }
 
-        if ($sale->document_type === 'invoice' || !empty($sale->sri_access_key)) {
+        if ($sale->document_type === 'invoice' || ($sale->document_type !== 'sale_note' && !empty($sale->sri_access_key))) {
             $pdf = Pdf::loadView('pdf.ride', compact('sale', 'sucursal', 'autorizacion'));
             $fileName = $this->buildDownloadFileName($sale, 'pdf');
             return $pdf->stream($fileName);
